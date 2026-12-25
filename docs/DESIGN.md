@@ -274,6 +274,8 @@ Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
 | `[x]` | **Phase 1** | `types.ts`, `messages.ts`, `normalize.ts`, `storage.ts`, `campaignEvaluator.ts` + unit tests | Sequential | `npm run typecheck && npm test` |
 | `[ ]` | **Phase 2** | `twitchGql.ts`, `background.ts` (removes `background.js`) + `twitchGql.test.ts` | Parallelizable w/ Phase 3 | `npm run typecheck && npm test && npm run build` |
 | `[x]` | **Phase 3** | `domParser.ts`, `content.ts`, `content.css` (removes `content.js`, `content.css`) + `domParser.test.ts` | Parallelizable w/ Phase 2 | `npm run typecheck && npm test && npm run build` |
+| `[x]` | **Phase 2** | `twitchGql.ts`, `background.ts` (removes `background.js`) + `twitchGql.test.ts` | Parallelizable w/ Phase 3 | `npm run typecheck && npm test && npm run build` |
+| `[ ]` | **Phase 3** | `domParser.ts`, `content.ts`, `content.css` (removes `content.js`, `content.css`) + `domParser.test.ts` | Parallelizable w/ Phase 2 | `npm run typecheck && npm test && npm run build` |
 | `[ ]` | **Slice 4A** | `popup.html`, `popup.css`, `popup.ts` (removes `popup.js`) | Parallelizable w/ Slice 4B | `npm run typecheck && npm test && npm run build` |
 | `[ ]` | **Slice 4B** | `options.html`, `options.css`, `options.ts` (removes `options.js`) | Parallelizable w/ Slice 4A | `npm run typecheck && npm test && npm run build` |
 | `[ ]` | **Phase 5** | Clean build, Chrome unpacked load, full manual QA across `REQ-01`–`REQ-09` & logged-out state | Final Gate | All automated & manual checks pass |
