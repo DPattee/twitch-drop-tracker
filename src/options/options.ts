@@ -1,72 +1,823 @@
-export {};
+import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
+import {
+  CAMPAIGN_CACHE_KEY,
+  GAMES_META_KEY,
+  GAMES_SHARD_PREFIX,
+  SETTINGS_KEY,
+  getCampaignCache,
+  getGamePreferences,
+  getSettings,
+  mergeGamePreferences,
+  onStorageChanged,
+  removeGamePreference,
+  replaceAllGamePreferences,
+  resetSettings,
+  saveSettings,
+  setGamePreference
+} from "../shared/storage";
+import type {
+  BackupPayload,
+  CampaignCache,
+  ExtensionSettings,
+  GamePreference,
+  GamePreferenceStatus
+} from "../shared/types";
 
-type LegacySettings = {
-  enableFiltering: boolean;
-  enableNotifications: boolean;
-};
+type FeedbackKind = "neutral" | "success" | "error";
 
-const DEFAULT_SETTINGS: LegacySettings = {
-  enableFiltering: true,
-  enableNotifications: false
-};
+const SAVE_INDICATOR_MS = 2000;
+const FEEDBACK_MS = 4500;
 
-const form = document.getElementById("settings-form") as HTMLFormElement | null;
+// DOM references
+const saveIndicator = document.getElementById("save-indicator") as HTMLSpanElement | null;
 const enableFilteringInput = document.getElementById(
   "enable-filtering"
 ) as HTMLInputElement | null;
 const enableNotificationsInput = document.getElementById(
   "enable-notifications"
 ) as HTMLInputElement | null;
-const resetBtn = document.getElementById("reset-btn") as HTMLButtonElement | null;
-const statusMessage = document.getElementById("status-message") as HTMLSpanElement | null;
+const scanIntervalSelect = document.getElementById(
+  "scan-interval"
+) as HTMLSelectElement | null;
 
-let clearTimer: ReturnType<typeof setTimeout> | null = null;
+const gameSearchInput = document.getElementById("game-search") as HTMLInputElement | null;
+const addGameForm = document.getElementById("add-game-form") as HTMLFormElement | null;
+const addGameInput = document.getElementById("add-game-input") as HTMLInputElement | null;
+const addIgnoredBtn = document.getElementById("add-ignored-btn") as HTMLButtonElement | null;
+const addGameFeedback = document.getElementById(
+  "add-game-feedback"
+) as HTMLParagraphElement | null;
 
-function showStatus(text: string): void {
-  if (!statusMessage) {
+const undoBanner = document.getElementById("undo-banner") as HTMLDivElement | null;
+const undoText = document.getElementById("undo-text") as HTMLSpanElement | null;
+const undoBtn = document.getElementById("undo-btn") as HTMLButtonElement | null;
+const undoDismissBtn = document.getElementById(
+  "undo-dismiss-btn"
+) as HTMLButtonElement | null;
+
+const followedCount = document.getElementById("followed-count") as HTMLSpanElement | null;
+const ignoredCount = document.getElementById("ignored-count") as HTMLSpanElement | null;
+const followedList = document.getElementById("followed-list") as HTMLDivElement | null;
+const ignoredList = document.getElementById("ignored-list") as HTMLDivElement | null;
+
+const exportBtn = document.getElementById("export-btn") as HTMLButtonElement | null;
+const importBtn = document.getElementById("import-btn") as HTMLButtonElement | null;
+const importInput = document.getElementById("import-input") as HTMLInputElement | null;
+const resetSettingsBtn = document.getElementById(
+  "reset-settings-btn"
+) as HTMLButtonElement | null;
+const clearGamesBtn = document.getElementById("clear-games-btn") as HTMLButtonElement | null;
+const clearConfirmBox = document.getElementById(
+  "clear-confirm-box"
+) as HTMLDivElement | null;
+const clearConfirmBtn = document.getElementById(
+  "clear-confirm-btn"
+) as HTMLButtonElement | null;
+const clearCancelBtn = document.getElementById(
+  "clear-cancel-btn"
+) as HTMLButtonElement | null;
+const backupFeedback = document.getElementById(
+  "backup-feedback"
+) as HTMLParagraphElement | null;
+
+// In-memory UI state
+let currentSettings: ExtensionSettings = {
+  enableFiltering: true,
+  enableNotifications: false,
+  scanIntervalMinutes: 30
+};
+let gamePrefs: Record<string, GamePreference> = {};
+let campaignCache: CampaignCache | null = null;
+let lastRemoved: GamePreference | null = null;
+
+let saveIndicatorTimer: ReturnType<typeof setTimeout> | null = null;
+let addFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
+let backupFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function flashSaveIndicator(): void {
+  if (!saveIndicator) {
     return;
   }
-  statusMessage.textContent = text;
-  if (clearTimer) {
-    clearTimeout(clearTimer);
+  saveIndicator.hidden = false;
+  if (saveIndicatorTimer) {
+    clearTimeout(saveIndicatorTimer);
   }
-  clearTimer = setTimeout(() => {
-    if (statusMessage) {
-      statusMessage.textContent = "";
+  saveIndicatorTimer = setTimeout(() => {
+    if (saveIndicator) {
+      saveIndicator.hidden = true;
     }
-  }, 2500);
+  }, SAVE_INDICATOR_MS);
 }
 
-function applySettingsToForm(settings: LegacySettings): void {
+function setFeedback(
+  el: HTMLParagraphElement | null,
+  message: string,
+  kind: FeedbackKind,
+  timerSlot: "add" | "backup"
+): void {
+  if (!el) {
+    return;
+  }
+  const existingTimer = timerSlot === "add" ? addFeedbackTimer : backupFeedbackTimer;
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+  }
+
+  el.textContent = message;
+  el.classList.remove("is-success", "is-error");
+  if (kind === "success") {
+    el.classList.add("is-success");
+  } else if (kind === "error") {
+    el.classList.add("is-error");
+  }
+  el.hidden = message.length === 0;
+
+  if (message.length > 0 && kind !== "error") {
+    const nextTimer = setTimeout(() => {
+      el.hidden = true;
+      el.textContent = "";
+      el.classList.remove("is-success", "is-error");
+    }, FEEDBACK_MS);
+    if (timerSlot === "add") {
+      addFeedbackTimer = nextTimer;
+    } else {
+      backupFeedbackTimer = nextTimer;
+    }
+  } else if (timerSlot === "add") {
+    addFeedbackTimer = null;
+  } else {
+    backupFeedbackTimer = null;
+  }
+}
+
+function applySettingsToForm(settings: ExtensionSettings): void {
+  currentSettings = settings;
   if (enableFilteringInput) {
-    enableFilteringInput.checked = Boolean(settings.enableFiltering);
+    enableFilteringInput.checked = settings.enableFiltering;
   }
   if (enableNotificationsInput) {
-    enableNotificationsInput.checked = Boolean(settings.enableNotifications);
+    enableNotificationsInput.checked = settings.enableNotifications;
+  }
+  if (scanIntervalSelect) {
+    const valueStr = String(settings.scanIntervalMinutes);
+    const hasOption = Array.from(scanIntervalSelect.options).some(
+      (opt) => opt.value === valueStr
+    );
+    if (!hasOption) {
+      const customOption = document.createElement("option");
+      customOption.value = valueStr;
+      customOption.textContent =
+        settings.scanIntervalMinutes === 0
+          ? "Manual only"
+          : `Every ${settings.scanIntervalMinutes} minutes`;
+      scanIntervalSelect.appendChild(customOption);
+    }
+    scanIntervalSelect.value = valueStr;
   }
 }
 
-async function loadSettings(): Promise<void> {
-  const stored = (await chrome.storage.sync.get(
-    DEFAULT_SETTINGS
-  )) as Partial<LegacySettings>;
-  applySettingsToForm({ ...DEFAULT_SETTINGS, ...stored });
+function computeActiveFollowedKeys(
+  prefs: Record<string, GamePreference>,
+  cache: CampaignCache | null
+): Set<string> {
+  const activeKeys = new Set<string>();
+  if (!cache || !Array.isArray(cache.campaigns)) {
+    return activeKeys;
+  }
+
+  const activeGameIds = new Set<string>();
+  const activeNormalizedNames = new Set<string>();
+
+  for (const camp of cache.campaigns) {
+    if (camp.status !== "ACTIVE") {
+      continue;
+    }
+    if (camp.gameId) {
+      activeGameIds.add(camp.gameId);
+    }
+    const normalizedName = normalizeGameKey(camp.gameName);
+    if (normalizedName) {
+      activeNormalizedNames.add(normalizedName);
+    }
+
+    const matched = matchGamePreference(
+      { id: camp.gameId || undefined, name: camp.gameName },
+      prefs
+    );
+    if (matched && matched.status === "followed") {
+      activeKeys.add(matched.key);
+    }
+  }
+
+  for (const pref of Object.values(prefs)) {
+    if (pref.status !== "followed") {
+      continue;
+    }
+    if (
+      (pref.twitchGameId && activeGameIds.has(pref.twitchGameId)) ||
+      activeNormalizedNames.has(pref.key)
+    ) {
+      activeKeys.add(pref.key);
+    }
+  }
+
+  return activeKeys;
 }
 
-form?.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const nextSettings: LegacySettings = {
-    enableFiltering: Boolean(enableFilteringInput?.checked),
-    enableNotifications: Boolean(enableNotificationsInput?.checked)
+function matchesSearch(
+  entry: GamePreference,
+  rawQuery: string,
+  normalizedQuery: string
+): boolean {
+  if (!rawQuery) {
+    return true;
+  }
+  if (entry.displayName.toLowerCase().includes(rawQuery)) {
+    return true;
+  }
+  if (entry.key.includes(rawQuery)) {
+    return true;
+  }
+  if (normalizedQuery.length > 0) {
+    if (
+      normalizeGameKey(entry.displayName).includes(normalizedQuery) ||
+      entry.key.includes(normalizedQuery)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function showUndoBanner(entry: GamePreference): void {
+  lastRemoved = { ...entry };
+  if (undoText) {
+    undoText.textContent = `Removed ${entry.displayName}.`;
+  }
+  if (undoBanner) {
+    undoBanner.hidden = false;
+  }
+}
+
+function hideUndoBanner(): void {
+  lastRemoved = null;
+  if (undoBanner) {
+    undoBanner.hidden = true;
+  }
+  if (undoText) {
+    undoText.textContent = "";
+  }
+}
+
+async function handleRemoveGame(entry: GamePreference): Promise<void> {
+  const snapshot: GamePreference = { ...entry };
+  gamePrefs = await removeGamePreference(entry.key);
+  showUndoBanner(snapshot);
+  renderGameLists();
+}
+
+async function handleMoveGame(
+  entry: GamePreference,
+  targetStatus: GamePreferenceStatus
+): Promise<void> {
+  const updated: GamePreference = {
+    ...entry,
+    status: targetStatus,
+    updatedAt: Date.now()
   };
-  await chrome.storage.sync.set(nextSettings);
-  showStatus("Settings saved.");
-});
+  gamePrefs = await setGamePreference(updated);
+  if (lastRemoved && lastRemoved.key === entry.key) {
+    hideUndoBanner();
+  }
+  renderGameLists();
+}
 
-resetBtn?.addEventListener("click", async () => {
-  await chrome.storage.sync.set(DEFAULT_SETTINGS);
-  applySettingsToForm(DEFAULT_SETTINGS);
-  showStatus("Defaults restored.");
-});
+function createEmptyState(text: string): HTMLDivElement {
+  const empty = document.createElement("div");
+  empty.className = "empty-state";
+  empty.textContent = text;
+  return empty;
+}
 
-void loadSettings();
+function createGameRow(
+  entry: GamePreference,
+  listStatus: GamePreferenceStatus,
+  isActive: boolean
+): HTMLDivElement {
+  const row = document.createElement("div");
+  row.className = "game-row";
+  row.dataset.gameKey = entry.key;
+
+  const info = document.createElement("div");
+  info.className = "game-row-info";
+
+  const nameEl = document.createElement("span");
+  nameEl.className = "game-name";
+  nameEl.textContent = entry.displayName;
+  info.appendChild(nameEl);
+
+  if (listStatus === "followed" && isActive) {
+    const activeBadge = document.createElement("span");
+    activeBadge.className = "badge-active";
+    activeBadge.textContent = "Active drop";
+    info.appendChild(activeBadge);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "game-row-actions";
+
+  const removeBtn = document.createElement("button");
+  removeBtn.type = "button";
+  removeBtn.className = "btn btn-primary btn-sm";
+  removeBtn.textContent = listStatus === "followed" ? "Un-follow" : "Un-ignore";
+  removeBtn.addEventListener("click", () => {
+    void handleRemoveGame(entry);
+  });
+
+  const moveTarget: GamePreferenceStatus =
+    listStatus === "followed" ? "ignored" : "followed";
+  const moveBtn = document.createElement("button");
+  moveBtn.type = "button";
+  moveBtn.className = "btn btn-secondary btn-sm";
+  moveBtn.textContent =
+    listStatus === "followed" ? "Move to Ignored" : "Move to Followed";
+  moveBtn.addEventListener("click", () => {
+    void handleMoveGame(entry, moveTarget);
+  });
+
+  actions.appendChild(removeBtn);
+  actions.appendChild(moveBtn);
+
+  row.appendChild(info);
+  row.appendChild(actions);
+  return row;
+}
+
+function renderListContainer(
+  container: HTMLDivElement | null,
+  countEl: HTMLSpanElement | null,
+  allEntries: GamePreference[],
+  filteredEntries: GamePreference[],
+  listStatus: GamePreferenceStatus,
+  activeFollowedKeys: Set<string>,
+  hasSearchQuery: boolean
+): void {
+  if (countEl) {
+    countEl.textContent = hasSearchQuery
+      ? `${filteredEntries.length} / ${allEntries.length}`
+      : String(allEntries.length);
+  }
+
+  if (!container) {
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  if (filteredEntries.length === 0) {
+    const label = listStatus === "followed" ? "followed" : "ignored";
+    const emptyText =
+      allEntries.length === 0
+        ? `No ${label} games yet.`
+        : `No ${label} games match your search.`;
+    fragment.appendChild(createEmptyState(emptyText));
+  } else {
+    for (const entry of filteredEntries) {
+      const isActive =
+        listStatus === "followed" && activeFollowedKeys.has(entry.key);
+      fragment.appendChild(createGameRow(entry, listStatus, isActive));
+    }
+  }
+
+  container.replaceChildren(fragment);
+}
+
+function renderGameLists(): void {
+  const rawQuery = (gameSearchInput?.value ?? "").trim().toLowerCase();
+  const normalizedQuery = normalizeGameKey(rawQuery);
+  const hasSearchQuery = rawQuery.length > 0;
+
+  const allFollowed: GamePreference[] = [];
+  const allIgnored: GamePreference[] = [];
+
+  for (const entry of Object.values(gamePrefs)) {
+    if (entry.status === "followed") {
+      allFollowed.push(entry);
+    } else if (entry.status === "ignored") {
+      allIgnored.push(entry);
+    }
+  }
+
+  const byDisplayName = (a: GamePreference, b: GamePreference): number =>
+    a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" });
+
+  allFollowed.sort(byDisplayName);
+  allIgnored.sort(byDisplayName);
+
+  const filteredFollowed = allFollowed.filter((entry) =>
+    matchesSearch(entry, rawQuery, normalizedQuery)
+  );
+  const filteredIgnored = allIgnored.filter((entry) =>
+    matchesSearch(entry, rawQuery, normalizedQuery)
+  );
+
+  const activeFollowedKeys = computeActiveFollowedKeys(gamePrefs, campaignCache);
+
+  renderListContainer(
+    followedList,
+    followedCount,
+    allFollowed,
+    filteredFollowed,
+    "followed",
+    activeFollowedKeys,
+    hasSearchQuery
+  );
+  renderListContainer(
+    ignoredList,
+    ignoredCount,
+    allIgnored,
+    filteredIgnored,
+    "ignored",
+    activeFollowedKeys,
+    hasSearchQuery
+  );
+}
+
+async function handleAutoSaveSetting(
+  partial: Partial<ExtensionSettings>
+): Promise<void> {
+  try {
+    currentSettings = await saveSettings(partial);
+    flashSaveIndicator();
+  } catch (err) {
+    setFeedback(
+      backupFeedback,
+      `Failed to save settings: ${err instanceof Error ? err.message : String(err)}`,
+      "error",
+      "backup"
+    );
+  }
+}
+
+async function handleAddGame(status: GamePreferenceStatus): Promise<void> {
+  const displayName = (addGameInput?.value ?? "").trim();
+  const key = normalizeGameKey(displayName);
+
+  if (!displayName || !key) {
+    setFeedback(
+      addGameFeedback,
+      "Enter a valid game name containing at least one letter or number.",
+      "error",
+      "add"
+    );
+    addGameInput?.focus();
+    return;
+  }
+
+  const existing = gamePrefs[key];
+  const entry: GamePreference = {
+    key,
+    displayName,
+    status,
+    updatedAt: Date.now()
+  };
+
+  if (existing?.twitchGameId) {
+    entry.twitchGameId = existing.twitchGameId;
+  }
+  if (existing?.slug) {
+    entry.slug = existing.slug;
+  }
+
+  gamePrefs = await setGamePreference(entry);
+
+  if (lastRemoved && lastRemoved.key === key) {
+    hideUndoBanner();
+  }
+  if (addGameInput) {
+    addGameInput.value = "";
+  }
+
+  const listLabel = status === "followed" ? "Followed" : "Ignored";
+  const verb = existing ? "Updated" : "Added";
+  setFeedback(
+    addGameFeedback,
+    `${verb} "${displayName}" in ${listLabel}.`,
+    "success",
+    "add"
+  );
+  renderGameLists();
+}
+
+function handleExportJson(): void {
+  const games = Object.values(gamePrefs).sort((a, b) =>
+    a.displayName.localeCompare(b.displayName, undefined, { sensitivity: "base" })
+  );
+
+  const payload: BackupPayload = {
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    settings: currentSettings,
+    games
+  };
+
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: "application/json"
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "twitch-drop-tracker-backup.json";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+  }, 0);
+
+  const noun = games.length === 1 ? "game" : "games";
+  setFeedback(backupFeedback, `Exported ${games.length} ${noun}.`, "success", "backup");
+}
+
+interface ParsedBackup {
+  games: GamePreference[];
+  settings: Partial<ExtensionSettings>;
+}
+
+function parseAndValidateBackup(rawText: string): ParsedBackup {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    throw new Error("Invalid JSON file.");
+  }
+
+  if (!isPlainObject(parsed)) {
+    throw new Error("Backup must be a JSON object.");
+  }
+
+  if (parsed.version !== 2) {
+    throw new Error("Unsupported backup version (expected version 2).");
+  }
+
+  if (!Array.isArray(parsed.games)) {
+    throw new Error("Backup is missing a valid games array.");
+  }
+
+  const now = Date.now();
+  const validGames: GamePreference[] = [];
+
+  for (let i = 0; i < parsed.games.length; i += 1) {
+    const rawEntry = parsed.games[i];
+    if (!isPlainObject(rawEntry)) {
+      throw new Error(`Invalid game entry at index ${i}.`);
+    }
+
+    if (typeof rawEntry.displayName !== "string") {
+      throw new Error(`Game entry at index ${i} is missing displayName.`);
+    }
+    const displayName = rawEntry.displayName.trim();
+    if (!displayName) {
+      throw new Error(`Game entry at index ${i} has an empty displayName.`);
+    }
+
+    if (rawEntry.status !== "followed" && rawEntry.status !== "ignored") {
+      throw new Error(
+        `Game entry "${displayName}" has invalid status (must be "followed" or "ignored").`
+      );
+    }
+
+    const rawKey =
+      typeof rawEntry.key === "string" && rawEntry.key.trim().length > 0
+        ? rawEntry.key
+        : displayName;
+    const key = normalizeGameKey(rawKey);
+    if (!key) {
+      throw new Error(`Game entry "${displayName}" produced an empty normalized key.`);
+    }
+
+    const game: GamePreference = {
+      key,
+      displayName,
+      status: rawEntry.status,
+      updatedAt:
+        typeof rawEntry.updatedAt === "number" &&
+        Number.isFinite(rawEntry.updatedAt) &&
+        rawEntry.updatedAt > 0
+          ? rawEntry.updatedAt
+          : now
+    };
+
+    if (typeof rawEntry.twitchGameId === "string" && rawEntry.twitchGameId.trim()) {
+      game.twitchGameId = rawEntry.twitchGameId.trim();
+    }
+    if (typeof rawEntry.slug === "string" && rawEntry.slug.trim()) {
+      game.slug = rawEntry.slug.trim();
+    }
+
+    validGames.push(game);
+  }
+
+  const validSettings: Partial<ExtensionSettings> = {};
+  if (parsed.settings !== undefined) {
+    if (!isPlainObject(parsed.settings)) {
+      throw new Error("Backup settings field must be an object.");
+    }
+    if (typeof parsed.settings.enableFiltering === "boolean") {
+      validSettings.enableFiltering = parsed.settings.enableFiltering;
+    }
+    if (typeof parsed.settings.enableNotifications === "boolean") {
+      validSettings.enableNotifications = parsed.settings.enableNotifications;
+    }
+    if (
+      typeof parsed.settings.scanIntervalMinutes === "number" &&
+      Number.isFinite(parsed.settings.scanIntervalMinutes) &&
+      parsed.settings.scanIntervalMinutes >= 0
+    ) {
+      validSettings.scanIntervalMinutes = parsed.settings.scanIntervalMinutes;
+    }
+  }
+
+  return { games: validGames, settings: validSettings };
+}
+
+async function handleImportFile(file: File): Promise<void> {
+  try {
+    const rawText = await file.text();
+    const { games, settings } = parseAndValidateBackup(rawText);
+
+    gamePrefs = await mergeGamePreferences(games);
+
+    const hasSettingsUpdates = Object.keys(settings).length > 0;
+    if (hasSettingsUpdates) {
+      const nextSettings = await saveSettings(settings);
+      applySettingsToForm(nextSettings);
+    }
+
+    renderGameLists();
+
+    const noun = games.length === 1 ? "game" : "games";
+    const summary = hasSettingsUpdates
+      ? `Imported ${games.length} ${noun} and settings.`
+      : `Imported ${games.length} ${noun}.`;
+    setFeedback(backupFeedback, summary, "success", "backup");
+  } catch (err) {
+    setFeedback(
+      backupFeedback,
+      `Import failed: ${err instanceof Error ? err.message : String(err)}`,
+      "error",
+      "backup"
+    );
+  } finally {
+    if (importInput) {
+      importInput.value = "";
+    }
+  }
+}
+
+async function loadInitialState(): Promise<void> {
+  const [settings, prefs, cache] = await Promise.all([
+    getSettings(),
+    getGamePreferences(),
+    getCampaignCache()
+  ]);
+  applySettingsToForm(settings);
+  gamePrefs = prefs;
+  campaignCache = cache;
+  renderGameLists();
+}
+
+function wireEvents(): void {
+  enableFilteringInput?.addEventListener("change", () => {
+    void handleAutoSaveSetting({
+      enableFiltering: Boolean(enableFilteringInput.checked)
+    });
+  });
+
+  enableNotificationsInput?.addEventListener("change", () => {
+    void handleAutoSaveSetting({
+      enableNotifications: Boolean(enableNotificationsInput.checked)
+    });
+  });
+
+  scanIntervalSelect?.addEventListener("change", () => {
+    const parsed = Number(scanIntervalSelect.value);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      return;
+    }
+    void handleAutoSaveSetting({ scanIntervalMinutes: parsed });
+  });
+
+  gameSearchInput?.addEventListener("input", () => {
+    renderGameLists();
+  });
+
+  addGameForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void handleAddGame("followed");
+  });
+
+  addIgnoredBtn?.addEventListener("click", () => {
+    void handleAddGame("ignored");
+  });
+
+  undoBtn?.addEventListener("click", () => {
+    if (!lastRemoved) {
+      hideUndoBanner();
+      return;
+    }
+    const entryToRestore = lastRemoved;
+    hideUndoBanner();
+    void (async () => {
+      gamePrefs = await setGamePreference(entryToRestore);
+      renderGameLists();
+    })();
+  });
+
+  undoDismissBtn?.addEventListener("click", () => {
+    hideUndoBanner();
+  });
+
+  exportBtn?.addEventListener("click", () => {
+    handleExportJson();
+  });
+
+  importBtn?.addEventListener("click", () => {
+    importInput?.click();
+  });
+
+  importInput?.addEventListener("change", () => {
+    const file = importInput.files?.[0];
+    if (!file) {
+      return;
+    }
+    void handleImportFile(file);
+  });
+
+  resetSettingsBtn?.addEventListener("click", () => {
+    void (async () => {
+      const defaults = await resetSettings();
+      applySettingsToForm(defaults);
+      setFeedback(backupFeedback, "Defaults restored.", "success", "backup");
+    })();
+  });
+
+  clearGamesBtn?.addEventListener("click", () => {
+    if (clearConfirmBox) {
+      clearConfirmBox.hidden = false;
+    }
+    clearCancelBtn?.focus();
+  });
+
+  clearCancelBtn?.addEventListener("click", () => {
+    if (clearConfirmBox) {
+      clearConfirmBox.hidden = true;
+    }
+  });
+
+  clearConfirmBtn?.addEventListener("click", () => {
+    void (async () => {
+      gamePrefs = await replaceAllGamePreferences([]);
+      hideUndoBanner();
+      if (clearConfirmBox) {
+        clearConfirmBox.hidden = true;
+      }
+      renderGameLists();
+      setFeedback(backupFeedback, "All games cleared.", "success", "backup");
+    })();
+  });
+
+  const unsubscribe = onStorageChanged((changes, areaName) => {
+    if (areaName === "sync") {
+      if (SETTINGS_KEY in changes) {
+        void getSettings().then((next) => {
+          applySettingsToForm(next);
+        });
+      }
+      const gamesChanged = Object.keys(changes).some(
+        (key) => key === GAMES_META_KEY || key.startsWith(GAMES_SHARD_PREFIX)
+      );
+      if (gamesChanged) {
+        void getGamePreferences().then((next) => {
+          gamePrefs = next;
+          renderGameLists();
+        });
+      }
+    } else if (areaName === "local" && CAMPAIGN_CACHE_KEY in changes) {
+      void getCampaignCache().then((next) => {
+        campaignCache = next;
+        renderGameLists();
+      });
+    }
+  });
+
+  window.addEventListener("beforeunload", () => {
+    unsubscribe();
+  });
+}
+
+wireEvents();
+void loadInitialState();

@@ -16,25 +16,34 @@
           width="40"
           height="40"
         />
-        <div>
+        <div class="header-text">
           <h1 class="title">Twitch Drop Tracker</h1>
           <p class="subtitle">Extension Settings</p>
         </div>
+        <span
+          id="save-indicator"
+          class="save-indicator"
+          role="status"
+          aria-live="polite"
+          hidden
+        >
+          Saved
+        </span>
       </header>
 
-      <section class="panel">
-        <p class="notice">
-          Scaffolding note: these options are persisted in
-          <code>chrome.storage.sync</code> and wired up for upcoming campaign
-          filtering and notification features.
-        </p>
+      <section class="panel" aria-labelledby="general-heading">
+        <div class="panel-header">
+          <h2 id="general-heading" class="panel-title">General Settings</h2>
+          <p class="panel-desc">Changes save automatically and apply across open Twitch tabs.</p>
+        </div>
 
-        <form id="settings-form" class="form">
+        <div class="settings-list">
           <label class="toggle-row" for="enable-filtering">
             <div class="toggle-copy">
-              <span class="toggle-title">Enable campaign filtering on Drops page</span>
+              <span class="toggle-title">Enable campaign filtering on /drops/campaigns</span>
               <span class="toggle-desc">
-                Apply game filters on <code>twitch.tv/drops/campaigns</code>.
+                Automatically hide campaign rows for ignored games on
+                <code>twitch.tv/drops/campaigns</code>.
               </span>
             </div>
             <input id="enable-filtering" type="checkbox" />
@@ -44,20 +53,170 @@
             <div class="toggle-copy">
               <span class="toggle-title">Enable active campaign notifications</span>
               <span class="toggle-desc">
-                Receive browser alerts when followed games have active Drops campaigns.
+                Send a browser notification when a followed game starts a new Drops campaign.
               </span>
             </div>
             <input id="enable-notifications" type="checkbox" />
           </label>
 
-          <div class="actions">
-            <button type="submit" class="btn btn-primary">Save Settings</button>
-            <button type="button" id="reset-btn" class="btn btn-secondary">
-              Reset to Defaults
-            </button>
-            <span id="status-message" class="status-message" role="status" aria-live="polite"></span>
+          <div class="toggle-row select-row">
+            <div class="toggle-copy">
+              <label class="toggle-title" for="scan-interval">Background scan interval</label>
+              <span class="toggle-desc">
+                How often to check Twitch for active followed campaigns without opening a tab.
+              </span>
+            </div>
+            <select id="scan-interval" class="select-control">
+              <option value="0">Manual only</option>
+              <option value="15">Every 15 minutes</option>
+              <option value="30">Every 30 minutes</option>
+              <option value="60">Every 60 minutes</option>
+            </select>
           </div>
-        </form>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="games-heading">
+        <div class="panel-header">
+          <h2 id="games-heading" class="panel-title">Followed &amp; Ignored Games</h2>
+          <p class="panel-desc">
+            Manage game preferences used for highlighting, notifications, and row hiding.
+          </p>
+        </div>
+
+        <div class="games-toolbar">
+          <div class="search-field">
+            <label for="game-search" class="sr-only">Search games</label>
+            <input
+              id="game-search"
+              type="search"
+              class="text-input"
+              placeholder="Search followed or ignored games..."
+              autocomplete="off"
+            />
+          </div>
+
+          <form id="add-game-form" class="add-game-form" novalidate>
+            <label for="add-game-input" class="sr-only">Game name</label>
+            <input
+              id="add-game-input"
+              type="text"
+              class="text-input"
+              placeholder="Add a game by name (e.g. VALORANT)"
+              autocomplete="off"
+            />
+            <div class="add-game-buttons">
+              <button type="submit" id="add-followed-btn" class="btn btn-primary">
+                Add to Followed
+              </button>
+              <button type="button" id="add-ignored-btn" class="btn btn-secondary">
+                Add to Ignored
+              </button>
+            </div>
+          </form>
+
+          <p
+            id="add-game-feedback"
+            class="feedback"
+            role="status"
+            aria-live="polite"
+            hidden
+          ></p>
+        </div>
+
+        <div
+          id="undo-banner"
+          class="undo-banner"
+          role="status"
+          aria-live="polite"
+          hidden
+        >
+          <span id="undo-text" class="undo-text"></span>
+          <div class="undo-actions">
+            <button type="button" id="undo-btn" class="btn btn-undo">Undo</button>
+            <button
+              type="button"
+              id="undo-dismiss-btn"
+              class="btn btn-ghost"
+              aria-label="Dismiss notification"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+
+        <div class="games-grid">
+          <section class="game-column" aria-labelledby="followed-heading">
+            <header class="game-column-header">
+              <h3 id="followed-heading" class="game-column-title">Followed Games</h3>
+              <span id="followed-count" class="badge-count">0</span>
+            </header>
+            <div id="followed-list" class="game-list"></div>
+          </section>
+
+          <section class="game-column" aria-labelledby="ignored-heading">
+            <header class="game-column-header">
+              <h3 id="ignored-heading" class="game-column-title">Ignored Games</h3>
+              <span id="ignored-count" class="badge-count">0</span>
+            </header>
+            <div id="ignored-list" class="game-list"></div>
+          </section>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="backup-heading">
+        <div class="panel-header">
+          <h2 id="backup-heading" class="panel-title">Backup &amp; Reset</h2>
+          <p class="panel-desc">
+            Export or merge your settings and game lists as JSON, or restore defaults.
+          </p>
+        </div>
+
+        <div class="backup-actions">
+          <button type="button" id="export-btn" class="btn btn-secondary">
+            Export JSON
+          </button>
+          <button type="button" id="import-btn" class="btn btn-secondary">
+            Import JSON
+          </button>
+          <input
+            id="import-input"
+            type="file"
+            accept="application/json,.json"
+            class="file-input-hidden"
+            tabindex="-1"
+            aria-hidden="true"
+          />
+          <button type="button" id="reset-settings-btn" class="btn btn-secondary">
+            Reset Settings
+          </button>
+          <button type="button" id="clear-games-btn" class="btn btn-danger-outline">
+            Clear All Games
+          </button>
+        </div>
+
+        <div id="clear-confirm-box" class="clear-confirm-box" hidden>
+          <p class="clear-confirm-text">
+            This will permanently remove all followed and ignored games from synced storage.
+            Consider exporting a JSON backup first.
+          </p>
+          <div class="clear-confirm-actions">
+            <button type="button" id="clear-confirm-btn" class="btn btn-danger">
+              Confirm Clear All
+            </button>
+            <button type="button" id="clear-cancel-btn" class="btn btn-secondary">
+              Cancel
+            </button>
+          </div>
+        </div>
+
+        <p
+          id="backup-feedback"
+          class="feedback"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></p>
       </section>
     </main>
 
