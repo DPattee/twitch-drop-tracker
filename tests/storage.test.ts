@@ -1,0 +1,339 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  CAMPAIGN_CACHE_KEY,
+  DEFAULT_SETTINGS,
+  GAMES_META_KEY,
+  GAMES_SHARD_PREFIX,
+  MAX_SHARD_BYTES,
+  NOTIFIED_CAMPAIGNS_KEY,
+  NOTIFIED_TTL_MS,
+  SETTINGS_KEY,
+  getCampaignCache,
+  getGamePreferences,
+  getNotifiedCampaignIds,
+  getSettings,
+  markCampaignsNotified,
+  mergeGamePreferences,
+  migrateLegacySettings,
+  onStorageChanged,
+  packShards,
+  removeGamePreference,
+  replaceAllGamePreferences,
+  resetSettings,
+  saveCampaignCache,
+  saveSettings,
+  setGamePreference,
+  unpackShards
+} from "../src/shared/storage";
+import type { CampaignCache, GamePreference } from "../src/shared/types";
+
+type ChangeListener = (
+  changes: Record<string, chrome.storage.StorageChange>,
+  areaName: string
+) => void;
+
+function cloneValue<T>(value: T): T {
+  return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
+}
+
+function createMockStorageArea(
+  areaName: "sync" | "local",
+  listeners: Set<ChangeListener>
+) {
+  const store = new Map<string, unknown>();
+
+  const area = {
+    get: vi.fn(
+      async (
+        keys?: string | string[] | Record<string, unknown> | null
+      ): Promise<Record<string, unknown>> => {
+        const result: Record<string, unknown> = {};
+        if (keys === undefined || keys === null) {
+          for (const [k, v] of store.entries()) {
+            result[k] = cloneValue(v);
+          }
+          return result;
+        }
+        if (typeof keys === "string") {
+          if (store.has(keys)) {
+            result[keys] = cloneValue(store.get(keys));
+          }
+          return result;
+        }
+        if (Array.isArray(keys)) {
+          for (const k of keys) {
+            if (store.has(k)) {
+              result[k] = cloneValue(store.get(k));
+            }
+          }
+          return result;
+        }
+        for (const [k, fallback] of Object.entries(keys)) {
+          result[k] = store.has(k) ? cloneValue(store.get(k)) : fallback;
+        }
+        return result;
+      }
+    ),
+    set: vi.fn(async (items: Record<string, unknown>): Promise<void> => {
+      const changes: Record<string, chrome.storage.StorageChange> = {};
+      for (const [k, v] of Object.entries(items)) {
+        const oldValue = store.has(k) ? cloneValue(store.get(k)) : undefined;
+        store.set(k, cloneValue(v));
+        changes[k] = { oldValue, newValue: cloneValue(v) };
+      }
+      for (const listener of listeners) {
+        listener(changes, areaName);
+      }
+    }),
+    remove: vi.fn(async (keys: string | string[]): Promise<void> => {
+      const keyList = Array.isArray(keys) ? keys : [keys];
+      const changes: Record<string, chrome.storage.StorageChange> = {};
+      for (const k of keyList) {
+        if (store.has(k)) {
+          const oldValue = cloneValue(store.get(k));
+          store.delete(k);
+          changes[k] = { oldValue };
+        }
+      }
+      if (Object.keys(changes).length > 0) {
+        for (const listener of listeners) {
+          listener(changes, areaName);
+        }
+      }
+    }),
+    _raw: store
+  };
+
+  return area;
+}
+
+function makeSyntheticGames(count: number): GamePreference[] {
+  const games: GamePreference[] = [];
+  for (let i = 0; i < count; i += 1) {
+    games.push({
+      key: `synthetic game ${String(i).padStart(4, "0")} é`,
+      displayName: `Synthetic Game #${i} — Édition Spéciale`,
+      status: i % 2 === 0 ? "followed" : "ignored",
+      twitchGameId: String(100000 + i),
+      slug: `synthetic-game-${i}`,
+      updatedAt: 1_700_000_000_000 + i
+    });
+  }
+  return games;
+}
+
+const encoder = new TextEncoder();
+
+describe("packShards / unpackShards", () => {
+  it("packs 550+ synthetic UTF-8 games safely below 8192 bytes per item", () => {
+    const games = makeSyntheticGames(550);
+    const shards = packShards(games, MAX_SHARD_BYTES);
+
+    expect(shards.length).toBeGreaterThan(10);
+
+    for (let i = 0; i < shards.length; i += 1) {
+      const key = `${GAMES_SHARD_PREFIX}${i}`;
+      const serialized = JSON.stringify(shards[i]);
+      const valueBytes = encoder.encode(serialized).byteLength;
+      const totalItemBytes = encoder.encode(key + serialized).byteLength;
+
+      expect(valueBytes).toBeLessThanOrEqual(MAX_SHARD_BYTES);
+      expect(totalItemBytes).toBeLessThan(8192);
+    }
+
+    const roundTripped = unpackShards(shards);
+    expect(Object.keys(roundTripped)).toHaveLength(550);
+    expect(roundTripped[games[0].key]).toEqual(games[0]);
+    expect(roundTripped[games[549].key]).toEqual(games[549]);
+  });
+
+  it("returns empty array for empty input and deduplicates by key", () => {
+    expect(packShards([])).toEqual([]);
+
+    const shards = packShards([
+      {
+        key: "valorant",
+        displayName: "VALORANT",
+        status: "ignored",
+        updatedAt: 1
+      },
+      {
+        key: "valorant",
+        displayName: "VALORANT",
+        status: "followed",
+        updatedAt: 2
+      }
+    ]);
+
+    expect(shards).toHaveLength(1);
+    expect(shards[0]).toHaveLength(1);
+    expect(shards[0][0].status).toBe("followed");
+  });
+});
+
+describe("chrome.storage wrapper", () => {
+  let listeners: Set<ChangeListener>;
+  let syncArea: ReturnType<typeof createMockStorageArea>;
+  let localArea: ReturnType<typeof createMockStorageArea>;
+
+  beforeEach(() => {
+    listeners = new Set<ChangeListener>();
+    syncArea = createMockStorageArea("sync", listeners);
+    localArea = createMockStorageArea("local", listeners);
+
+    vi.stubGlobal("chrome", {
+      storage: {
+        sync: syncArea,
+        local: localArea,
+        onChanged: {
+          addListener: vi.fn((cb: ChangeListener) => listeners.add(cb)),
+          removeListener: vi.fn((cb: ChangeListener) => listeners.delete(cb))
+        }
+      }
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("migrates legacy v0.1.0 settings keys into tdt_settings and removes legacy keys", async () => {
+    syncArea._raw.set("enableFiltering", false);
+    syncArea._raw.set("enableNotifications", true);
+
+    const migrated = await migrateLegacySettings();
+    expect(migrated).toEqual({
+      enableFiltering: false,
+      enableNotifications: true,
+      scanIntervalMinutes: 30
+    });
+    expect(syncArea._raw.get(SETTINGS_KEY)).toEqual(migrated);
+    expect(syncArea._raw.has("enableFiltering")).toBe(false);
+    expect(syncArea._raw.has("enableNotifications")).toBe(false);
+  });
+
+  it("auto-migrates legacy settings on getSettings(), supports saveSettings() and resetSettings()", async () => {
+    syncArea._raw.set("enableFiltering", false);
+
+    const settings = await getSettings();
+    expect(settings).toEqual({
+      enableFiltering: false,
+      enableNotifications: false,
+      scanIntervalMinutes: 30
+    });
+
+    const updated = await saveSettings({ scanIntervalMinutes: 15 });
+    expect(updated).toEqual({
+      enableFiltering: false,
+      enableNotifications: false,
+      scanIntervalMinutes: 15
+    });
+
+    const reset = await resetSettings();
+    expect(reset).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it("writes 550+ games across sync shards, cleans up stale tail shards on shrink, and handles set/merge/remove", async () => {
+    const games = makeSyntheticGames(550);
+    await replaceAllGamePreferences(games);
+
+    const meta = syncArea._raw.get(GAMES_META_KEY) as {
+      version: number;
+      shardCount: number;
+    };
+    expect(meta.version).toBe(2);
+    expect(meta.shardCount).toBeGreaterThan(10);
+
+    const loaded = await getGamePreferences();
+    expect(Object.keys(loaded)).toHaveLength(550);
+
+    // Shrink down to 2 games and verify tail shards are removed
+    await replaceAllGamePreferences([games[0], games[1]]);
+    const shrunkMeta = syncArea._raw.get(GAMES_META_KEY) as {
+      shardCount: number;
+    };
+    expect(shrunkMeta.shardCount).toBe(1);
+    for (let i = 1; i < meta.shardCount; i += 1) {
+      expect(syncArea._raw.has(`${GAMES_SHARD_PREFIX}${i}`)).toBe(false);
+    }
+
+    // Add via set, merge, and remove down to 0
+    await setGamePreference({
+      key: "dota 2",
+      displayName: "Dota 2",
+      status: "followed",
+      updatedAt: 500
+    });
+    await mergeGamePreferences([
+      {
+        key: "dota 2",
+        displayName: "Dota 2",
+        status: "ignored",
+        updatedAt: 600
+      },
+      {
+        key: "warframe",
+        displayName: "Warframe",
+        status: "followed",
+        updatedAt: 700
+      }
+    ]);
+
+    const afterMerge = await getGamePreferences();
+    expect(afterMerge["dota 2"].status).toBe("ignored");
+    expect(afterMerge.warframe.status).toBe("followed");
+    expect(Object.keys(afterMerge)).toHaveLength(4);
+
+    await removeGamePreference(games[0].key);
+    await removeGamePreference(games[1].key);
+    await removeGamePreference("dota 2");
+    await removeGamePreference("warframe");
+
+    expect(await getGamePreferences()).toEqual({});
+    expect(syncArea._raw.has(`${GAMES_SHARD_PREFIX}0`)).toBe(false);
+  });
+
+  it("stores campaign cache and notified IDs strictly in local storage and prunes notified IDs after 30 days", async () => {
+    const cache: CampaignCache = {
+      fetchedAt: 1_700_000_000_000,
+      source: "gql",
+      authState: "authenticated",
+      campaigns: []
+    };
+
+    expect(await getCampaignCache()).toBeNull();
+    await saveCampaignCache(cache);
+    expect(await getCampaignCache()).toEqual(cache);
+    expect(localArea._raw.has(CAMPAIGN_CACHE_KEY)).toBe(true);
+    expect(syncArea._raw.has(CAMPAIGN_CACHE_KEY)).toBe(false);
+
+    const baseNow = 1_700_000_000_000;
+    await markCampaignsNotified(["old-campaign"], baseNow);
+    await markCampaignsNotified(
+      ["fresh-campaign"],
+      baseNow + NOTIFIED_TTL_MS + 1000
+    );
+
+    const notified = await getNotifiedCampaignIds(
+      baseNow + NOTIFIED_TTL_MS + 1000
+    );
+    expect(notified).toEqual({
+      "fresh-campaign": baseNow + NOTIFIED_TTL_MS + 1000
+    });
+    expect(localArea._raw.has(NOTIFIED_CAMPAIGNS_KEY)).toBe(true);
+    expect(syncArea._raw.has(NOTIFIED_CAMPAIGNS_KEY)).toBe(false);
+  });
+
+  it("subscribes and unsubscribes via onStorageChanged", async () => {
+    const received: Array<{ area: string; keys: string[] }> = [];
+    const unsubscribe = onStorageChanged((changes, areaName) => {
+      received.push({ area: areaName, keys: Object.keys(changes) });
+    });
+
+    await saveSettings({ enableNotifications: true });
+    unsubscribe();
+    await saveSettings({ enableNotifications: false });
+
+    expect(received).toEqual([{ area: "sync", keys: [SETTINGS_KEY] }]);
+  });
+});
