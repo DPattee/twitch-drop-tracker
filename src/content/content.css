@@ -1,0 +1,161 @@
+/* Namespaced styles for Twitch Drop Tracker on /drops/campaigns. */
+.tdt-root {
+  box-sizing: border-box;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.tdt-hidden-row {
+  display: none !important;
+}
+
+.tdt-temp-revealed {
+  border: 1px dashed rgba(173, 173, 184, 0.55) !important;
+  opacity: 0.78;
+}
+
+.tdt-glow-followed {
+  color: #e4ccff;
+  text-shadow:
+    0 0 8px rgba(169, 112, 255, 0.95),
+    0 0 18px rgba(145, 71, 255, 0.55);
+}
+
+.tdt-glow-expiring {
+  border: 1px solid rgba(255, 179, 0, 0.85) !important;
+  box-shadow:
+    0 0 12px rgba(255, 160, 0, 0.45),
+    inset 0 0 10px rgba(255, 160, 0, 0.12);
+}
+
+.tdt-dimmed {
+  opacity: 0.45;
+  filter: saturate(0.5);
+  transition: opacity 150ms ease, filter 150ms ease;
+}
+
+.tdt-dimmed:hover {
+  opacity: 0.78;
+}
+
+.tdt-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  color: #dedee3;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.tdt-pill-urgent {
+  color: #ffd573;
+  background: rgba(255, 160, 0, 0.18);
+  border-color: rgba(255, 179, 0, 0.55);
+}
+
+.tdt-pill-collected {
+  color: #b8f5c8;
+  background: rgba(46, 204, 113, 0.16);
+  border-color: rgba(46, 204, 113, 0.45);
+}
+
+.tdt-pill-hidden {
+  color: #adadb8;
+  background: rgba(173, 173, 184, 0.14);
+  border-color: rgba(173, 173, 184, 0.45);
+}
+
+@keyframes tdt-focus-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(145, 71, 255, 0.85);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(145, 71, 255, 0.35);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(145, 71, 255, 0);
+  }
+}
+
+.tdt-focus-pulse {
+  animation: tdt-focus-pulse 0.85s ease-out 2;
+  border-radius: 6px;
+}
+
+.tdt-row-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-top: 4px;
+  background: rgba(24, 24, 27, 0.88);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  color: #efeff1;
+  font-size: 12px;
+}
+
+.tdt-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-right: auto;
+}
+
+.tdt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tdt-btn {
+  appearance: none;
+  cursor: pointer;
+  padding: 4px 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #26262c;
+  color: #efeff1;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.tdt-btn:hover {
+  background: #32323a;
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.tdt-btn:focus-visible {
+  outline: 2px solid #a970ff;
+  outline-offset: 2px;
+}
+
+.tdt-btn-active.tdt-btn-follow {
+  background: #9147ff;
+  border-color: #a970ff;
+  color: #ffffff;
+}
+
+.tdt-btn-active.tdt-btn-follow:hover {
+  background: #772ce8;
+}
+
+.tdt-btn-active.tdt-btn-ignore {
+  background: #46464f;
+  border-color: rgba(173, 173, 184, 0.65);
+  color: #ffffff;
+}
+
+.tdt-btn-active.tdt-btn-ignore:hover {
+  background: #585863;
+}
