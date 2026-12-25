@@ -1,80 +1,521 @@
-(() => {
-  type LegacySettings = {
-    enableFiltering: boolean;
-    enableNotifications: boolean;
+import { ENDING_SOON_MS, evaluateCampaign } from "../shared/campaignEvaluator";
+import type { PageStatusResponse, RuntimeRequest } from "../shared/messages";
+import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
+import {
+  getCampaignCache,
+  getGamePreferences,
+  getSettings,
+  onStorageChanged,
+  removeGamePreference,
+  setGamePreference
+} from "../shared/storage";
+import type {
+  CampaignSnapshot,
+  GamePreference,
+  GamePreferenceStatus
+} from "../shared/types";
+import {
+  findCampaignRowElements,
+  mountRowControls,
+  type ParsedCampaignRow
+} from "./domParser";
+
+const RECONCILE_DEBOUNCE_MS = 100;
+const INITIAL_REFRESH_STALE_MS = 5 * 60 * 1000;
+const FOCUS_PULSE_MS = 1800;
+
+let tempShowHidden = false;
+let hiddenCount = 0;
+let visibleCount = 0;
+let hasTriggeredInitialRefresh = false;
+let lastUrl = window.location.href;
+let wasOnDropsCampaignsPage = false;
+let pendingDeepLinkKey: string | null = null;
+let reconcileTimer: number | null = null;
+let isReconciling = false;
+let rerunRequested = false;
+let activePulseTimer: number | null = null;
+let activePulseEl: HTMLElement | null = null;
+
+function isDropsCampaignsPage(): boolean {
+  return window.location.pathname.startsWith("/drops/campaigns");
+}
+
+function buildPageStatus(): PageStatusResponse {
+  return {
+    ok: true,
+    url: window.location.href,
+    pathname: window.location.pathname,
+    isDropsCampaignsPage: isDropsCampaignsPage(),
+    hiddenCount,
+    visibleCount,
+    tempShowHidden
   };
+}
 
-  const DEFAULT_SETTINGS: LegacySettings = {
-    enableFiltering: true,
-    enableNotifications: false
-  };
+function extractDeepLinkGameKey(hash: string): string | null {
+  if (!hash) {
+    return null;
+  }
+  const match = hash.match(/(?:^#|&)tdt-game=([^&]+)/);
+  if (!match) {
+    return null;
+  }
+  try {
+    const decoded = decodeURIComponent(match[1]);
+    const key = normalizeGameKey(decoded);
+    return key || null;
+  } catch {
+    return null;
+  }
+}
 
-  let currentSettings: LegacySettings = { ...DEFAULT_SETTINGS };
-  let lastUrl = window.location.href;
+function resetPageState(): void {
+  tempShowHidden = false;
+  hiddenCount = 0;
+  visibleCount = 0;
+  hasTriggeredInitialRefresh = false;
+  pendingDeepLinkKey = null;
+}
 
-  const isDropsCampaignsPage = (): boolean =>
-    window.location.pathname.startsWith("/drops/campaigns");
-
-  const logActiveRoute = (): void => {
-    console.log(
-      `[Twitch Drop Tracker] Active on ${window.location.pathname}${
-        isDropsCampaignsPage() ? " (Drops Campaigns)" : ""
-      }`
-    );
-  };
-
-  const handleRouteChange = (): void => {
-    if (window.location.href === lastUrl) {
-      return;
-    }
-    lastUrl = window.location.href;
-    logActiveRoute();
-  };
-
-  chrome.storage.sync.get(DEFAULT_SETTINGS, (stored) => {
-    currentSettings = {
-      ...DEFAULT_SETTINGS,
-      ...(stored as Partial<LegacySettings>)
-    };
-    logActiveRoute();
-  });
-
-  chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== "sync") {
-      return;
-    }
-    if ("enableFiltering" in changes) {
-      currentSettings.enableFiltering = Boolean(changes.enableFiltering.newValue);
-    }
-    if ("enableNotifications" in changes) {
-      currentSettings.enableNotifications = Boolean(changes.enableNotifications.newValue);
-    }
-    console.log("[Twitch Drop Tracker] Settings updated:", currentSettings);
-  });
-
-  chrome.runtime.onMessage.addListener(
-    (message: { type?: string }, _sender, sendResponse) => {
-      if (message?.type === "GET_PAGE_STATUS") {
-        sendResponse({
-          ok: true,
-          url: window.location.href,
-          pathname: window.location.pathname,
-          isDropsCampaignsPage: isDropsCampaignsPage(),
-          settings: currentSettings
-        });
-        return false;
-      }
+function matchSnapshotForRow(
+  row: ParsedCampaignRow,
+  pref: GamePreference | undefined,
+  campaigns: CampaignSnapshot[],
+  usedIds: Set<string>
+): CampaignSnapshot | undefined {
+  const candidates = campaigns.filter((campaign) => {
+    if (usedIds.has(campaign.id)) {
       return false;
     }
+    if (pref?.twitchGameId && campaign.gameId === pref.twitchGameId) {
+      return true;
+    }
+    const snapshotKey = campaign.gameKey || normalizeGameKey(campaign.gameName);
+    return snapshotKey === row.gameKey;
+  });
+
+  if (candidates.length === 0) {
+    return undefined;
+  }
+
+  let selected: CampaignSnapshot | undefined;
+  if (candidates.length > 1 && row.campaignName) {
+    const targetCampaignKey = normalizeGameKey(row.campaignName);
+    selected = candidates.find(
+      (c) => normalizeGameKey(c.name) === targetCampaignKey
+    );
+    if (!selected) {
+      selected = candidates.find((c) => {
+        const key = normalizeGameKey(c.name);
+        return (
+          key.includes(targetCampaignKey) || targetCampaignKey.includes(key)
+        );
+      });
+    }
+  }
+
+  if (!selected) {
+    selected =
+      candidates.find((c) => c.status === "ACTIVE") ?? candidates[0];
+  }
+
+  if (selected) {
+    usedIds.add(selected.id);
+  }
+  return selected;
+}
+
+async function togglePreference(
+  row: ParsedCampaignRow,
+  targetStatus: GamePreferenceStatus,
+  matched?: CampaignSnapshot
+): Promise<void> {
+  const prefs = await getGamePreferences();
+  const existing = matchGamePreference(
+    { id: matched?.gameId, name: row.gameName },
+    prefs
   );
 
-  // Track Twitch SPA navigations without overriding page globals.
-  window.addEventListener("popstate", handleRouteChange);
-  const observer = new MutationObserver(() => {
-    handleRouteChange();
-  });
-  observer.observe(document.documentElement, {
-    childList: true,
-    subtree: true
-  });
-})();
+  if (existing?.status === targetStatus) {
+    await removeGamePreference(existing.key);
+  } else {
+    const key = existing?.key ?? row.gameKey;
+    const entry: GamePreference = {
+      key,
+      displayName: row.gameName,
+      status: targetStatus,
+      twitchGameId: matched?.gameId ?? existing?.twitchGameId,
+      slug: matched?.gameSlug ?? existing?.slug,
+      updatedAt: Date.now()
+    };
+    await setGamePreference(entry);
+  }
+
+  await reconcilePage();
+}
+
+function triggerPulse(rowEl: HTMLElement): void {
+  if (activePulseTimer !== null) {
+    window.clearTimeout(activePulseTimer);
+    activePulseTimer = null;
+  }
+  if (activePulseEl && activePulseEl !== rowEl) {
+    activePulseEl.classList.remove("tdt-focus-pulse");
+  }
+
+  rowEl.classList.remove("tdt-focus-pulse");
+  // Force reflow so repeating the pulse restarts the keyframe animation.
+  void rowEl.offsetWidth;
+  rowEl.classList.add("tdt-focus-pulse");
+  activePulseEl = rowEl;
+
+  activePulseTimer = window.setTimeout(() => {
+    rowEl.classList.remove("tdt-focus-pulse");
+    if (activePulseEl === rowEl) {
+      activePulseEl = null;
+    }
+    activePulseTimer = null;
+  }, FOCUS_PULSE_MS);
+}
+
+function findRowElementForScroll(
+  gameKey: string,
+  campaignId?: string
+): HTMLElement | null {
+  if (campaignId) {
+    const byId = document.querySelector<HTMLElement>(
+      `[data-tdt-campaign-id="${CSS.escape(campaignId)}"]`
+    );
+    if (byId) {
+      return byId;
+    }
+  }
+
+  const normalized = normalizeGameKey(gameKey);
+  if (!normalized) {
+    return null;
+  }
+
+  const byKey = document.querySelector<HTMLElement>(
+    `[data-tdt-game-key="${CSS.escape(normalized)}"]`
+  );
+  if (byKey) {
+    return byKey;
+  }
+
+  const rows = findCampaignRowElements(document);
+  return rows.find((row) => row.gameKey === normalized)?.rowEl ?? null;
+}
+
+async function scrollToGame(
+  gameKey: string,
+  campaignId?: string
+): Promise<boolean> {
+  let rowEl = findRowElementForScroll(gameKey, campaignId);
+  if (!rowEl) {
+    await reconcilePage();
+    rowEl = findRowElementForScroll(gameKey, campaignId);
+  }
+  if (!rowEl) {
+    return false;
+  }
+
+  if (rowEl.classList.contains("tdt-hidden-row")) {
+    tempShowHidden = true;
+    await reconcilePage();
+    rowEl = findRowElementForScroll(gameKey, campaignId) ?? rowEl;
+  }
+
+  rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
+  triggerPulse(rowEl);
+  return true;
+}
+
+async function reconcilePage(): Promise<void> {
+  if (isReconciling) {
+    rerunRequested = true;
+    return;
+  }
+
+  isReconciling = true;
+  try {
+    do {
+      rerunRequested = false;
+
+      if (!isDropsCampaignsPage()) {
+        resetPageState();
+        wasOnDropsCampaignsPage = false;
+        continue;
+      }
+
+      if (!wasOnDropsCampaignsPage) {
+        wasOnDropsCampaignsPage = true;
+        pendingDeepLinkKey = extractDeepLinkGameKey(window.location.hash);
+      }
+
+      const [settings, prefs, cache] = await Promise.all([
+        getSettings(),
+        getGamePreferences(),
+        getCampaignCache()
+      ]);
+
+      // Non-blocking refresh if cache is absent or older than 5 minutes.
+      if (!hasTriggeredInitialRefresh) {
+        hasTriggeredInitialRefresh = true;
+        const isStale =
+          !cache || Date.now() - cache.fetchedAt > INITIAL_REFRESH_STALE_MS;
+        if (isStale) {
+          void chrome.runtime
+            .sendMessage({ type: "REFRESH_CAMPAIGNS" } satisfies RuntimeRequest)
+            .catch(() => {
+              // Ignore if service worker isn't ready yet.
+            });
+        }
+      }
+
+      const rows = findCampaignRowElements(document);
+      const campaigns = cache?.campaigns ?? [];
+      const usedSnapshotIds = new Set<string>();
+      const nowMs = Date.now();
+
+      let nextHiddenCount = 0;
+      let nextVisibleCount = 0;
+
+      for (const row of rows) {
+        const pref = matchGamePreference({ name: row.gameName }, prefs);
+        const matched = matchSnapshotForRow(row, pref, campaigns, usedSnapshotIds);
+
+        row.rowEl.setAttribute("data-tdt-game-key", row.gameKey);
+        if (matched) {
+          row.rowEl.setAttribute("data-tdt-campaign-id", matched.id);
+        } else {
+          row.rowEl.removeAttribute("data-tdt-campaign-id");
+        }
+
+        let preference: GamePreferenceStatus | "neutral";
+        let totalWatchDrops = 0;
+        let collectedWatchDrops = 0;
+        let shouldDim = false;
+        let isEndingSoon = false;
+        let msRemaining = 0;
+        let shouldGlowFollowed = false;
+        let shouldGlowExpiring = false;
+
+        if (matched) {
+          const evaluated = evaluateCampaign(matched, prefs, nowMs);
+          preference = evaluated.preference;
+          totalWatchDrops = evaluated.totalWatchDrops;
+          collectedWatchDrops = evaluated.collectedWatchDrops;
+          shouldDim = evaluated.shouldDim;
+          isEndingSoon = evaluated.isEndingSoon;
+          msRemaining = evaluated.msRemaining;
+          shouldGlowFollowed = evaluated.shouldGlowFollowed;
+          shouldGlowExpiring = evaluated.shouldGlowExpiring;
+        } else {
+          preference = pref?.status ?? "neutral";
+          if (row.fallbackEndAt) {
+            const parsedEnd = Date.parse(row.fallbackEndAt);
+            if (Number.isFinite(parsedEnd)) {
+              msRemaining = parsedEnd - nowMs;
+              isEndingSoon = msRemaining > 0 && msRemaining <= ENDING_SOON_MS;
+              shouldGlowExpiring = isEndingSoon;
+            }
+          }
+        }
+
+        const isIgnoredHidden =
+          settings.enableFiltering && preference === "ignored";
+        const isTempRevealed = isIgnoredHidden && tempShowHidden;
+
+        if (isIgnoredHidden) {
+          nextHiddenCount += 1;
+          row.rowEl.classList.toggle("tdt-temp-revealed", tempShowHidden);
+          row.rowEl.classList.toggle("tdt-hidden-row", !tempShowHidden);
+          row.rowEl.classList.remove("tdt-dimmed", "tdt-glow-expiring");
+          row.titleEl.classList.remove("tdt-glow-followed");
+        } else {
+          nextVisibleCount += 1;
+          row.rowEl.classList.remove("tdt-hidden-row", "tdt-temp-revealed");
+
+          if (shouldDim) {
+            row.rowEl.classList.add("tdt-dimmed");
+            row.rowEl.classList.remove("tdt-glow-expiring");
+            row.titleEl.classList.remove("tdt-glow-followed");
+          } else {
+            row.rowEl.classList.remove("tdt-dimmed");
+            row.titleEl.classList.toggle("tdt-glow-followed", shouldGlowFollowed);
+            row.rowEl.classList.toggle("tdt-glow-expiring", shouldGlowExpiring);
+          }
+        }
+
+        mountRowControls(
+          row,
+          {
+            preference,
+            isTempRevealed,
+            shouldDim,
+            isEndingSoon,
+            msRemaining,
+            totalWatchDrops,
+            collectedWatchDrops,
+            gameName: row.gameName
+          },
+          {
+            onToggleFollow: () => {
+              void togglePreference(row, "followed", matched);
+            },
+            onToggleIgnore: () => {
+              void togglePreference(row, "ignored", matched);
+            }
+          }
+        );
+      }
+
+      hiddenCount = nextHiddenCount;
+      visibleCount = nextVisibleCount;
+
+      if (pendingDeepLinkKey && rows.length > 0) {
+        const keyToScroll = pendingDeepLinkKey;
+        const found = findRowElementForScroll(keyToScroll);
+        if (found) {
+          pendingDeepLinkKey = null;
+          void scrollToGame(keyToScroll);
+        }
+      }
+    } while (rerunRequested);
+  } finally {
+    isReconciling = false;
+  }
+}
+
+function scheduleReconcile(): void {
+  if (reconcileTimer !== null) {
+    window.clearTimeout(reconcileTimer);
+  }
+  reconcileTimer = window.setTimeout(() => {
+    reconcileTimer = null;
+    void reconcilePage();
+  }, RECONCILE_DEBOUNCE_MS);
+}
+
+function isNodeInsideExtensionUi(node: Node): boolean {
+  const el = node instanceof Element ? node : node.parentElement;
+  if (!el) {
+    return false;
+  }
+  return Boolean(el.closest(".tdt-root, .tdt-row-controls"));
+}
+
+function isExtensionOnlyMutation(mutations: MutationRecord[]): boolean {
+  for (const mutation of mutations) {
+    if (isNodeInsideExtensionUi(mutation.target)) {
+      continue;
+    }
+
+    const touchedNodes = [
+      ...Array.from(mutation.addedNodes),
+      ...Array.from(mutation.removedNodes)
+    ];
+    if (
+      touchedNodes.length > 0 &&
+      touchedNodes.every((node) => isNodeInsideExtensionUi(node))
+    ) {
+      continue;
+    }
+
+    return false;
+  }
+  return true;
+}
+
+function handleRouteChange(): void {
+  const currentUrl = window.location.href;
+  if (currentUrl === lastUrl) {
+    return;
+  }
+  lastUrl = currentUrl;
+
+  if (!isDropsCampaignsPage()) {
+    resetPageState();
+    wasOnDropsCampaignsPage = false;
+    return;
+  }
+
+  pendingDeepLinkKey = extractDeepLinkGameKey(window.location.hash);
+  scheduleReconcile();
+}
+
+chrome.runtime.onMessage.addListener(
+  (message: RuntimeRequest, _sender, sendResponse) => {
+    if (!message || typeof message !== "object") {
+      return false;
+    }
+
+    switch (message.type) {
+      case "GET_PAGE_STATUS": {
+        sendResponse(buildPageStatus());
+        return false;
+      }
+      case "SET_TEMP_SHOW_HIDDEN": {
+        tempShowHidden = Boolean(message.enabled);
+        void reconcilePage().then(() => {
+          sendResponse(buildPageStatus());
+        });
+        return true;
+      }
+      case "SCROLL_TO_GAME": {
+        void scrollToGame(message.gameKey, message.campaignId).then((found) => {
+          sendResponse({ ok: true, found });
+        });
+        return true;
+      }
+      case "CAMPAIGN_DATA_UPDATED": {
+        scheduleReconcile();
+        sendResponse({ ok: true });
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+);
+
+onStorageChanged((_changes, areaName) => {
+  if (areaName !== "sync" && areaName !== "local") {
+    return;
+  }
+  scheduleReconcile();
+});
+
+window.addEventListener("popstate", handleRouteChange);
+window.addEventListener("hashchange", () => {
+  handleRouteChange();
+  if (isDropsCampaignsPage()) {
+    const key = extractDeepLinkGameKey(window.location.hash);
+    if (key) {
+      pendingDeepLinkKey = key;
+      scheduleReconcile();
+    }
+  }
+});
+
+const observer = new MutationObserver((mutations) => {
+  if (isExtensionOnlyMutation(mutations)) {
+    return;
+  }
+  handleRouteChange();
+  if (isDropsCampaignsPage()) {
+    scheduleReconcile();
+  }
+});
+
+observer.observe(document.documentElement, {
+  childList: true,
+  subtree: true
+});
+
+if (isDropsCampaignsPage()) {
+  pendingDeepLinkKey = extractDeepLinkGameKey(window.location.hash);
+  void reconcilePage();
+}
