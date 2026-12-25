@@ -1,38 +1,95 @@
-export {};
-
-type LegacySettings = {
-  enableFiltering: boolean;
-  enableNotifications: boolean;
-};
-
-const DEFAULT_SETTINGS: LegacySettings = {
-  enableFiltering: true,
-  enableNotifications: false
-};
+import {
+  evaluateAllCampaigns,
+  getActiveFollowedCampaigns
+} from "../shared/campaignEvaluator";
+import type {
+  PageStatusResponse,
+  RefreshCampaignsResponse
+} from "../shared/messages";
+import {
+  formatRelativeTime,
+  formatTimeRemaining,
+  matchGamePreference
+} from "../shared/normalize";
+import {
+  getCampaignCache,
+  getGamePreferences,
+  getSettings,
+  onStorageChanged
+} from "../shared/storage";
+import type {
+  CampaignCache,
+  EvaluatedCampaign,
+  GamePreference
+} from "../shared/types";
 
 const TWITCH_ORIGIN = "https://www.twitch.tv/";
-const DROPS_CAMPAIGNS_URL = "https://www.twitch.tv/drops/campaigns";
+const TWITCH_LOGIN_URL = "https://www.twitch.tv/login";
 
-const settingsBtn = document.getElementById("settings-btn") as HTMLButtonElement | null;
+type TabState = "not_twitch" | "needs_reload" | "other_twitch" | "campaigns";
+
+const refreshBtn = document.getElementById(
+  "refresh-btn"
+) as HTMLButtonElement | null;
+const refreshIcon = document.getElementById(
+  "refresh-icon"
+) as SVGElement | null;
+const settingsBtn = document.getElementById(
+  "settings-btn"
+) as HTMLButtonElement | null;
 const openCampaignsBtn = document.getElementById(
   "open-campaigns-btn"
 ) as HTMLButtonElement | null;
-const statusDot = document.getElementById("status-dot") as HTMLSpanElement | null;
-const statusText = document.getElementById("status-text") as HTMLSpanElement | null;
-const filteringBadge = document.getElementById("filtering-badge") as HTMLSpanElement | null;
+const toggleHiddenBtn = document.getElementById(
+  "toggle-hidden-btn"
+) as HTMLButtonElement | null;
+const toggleHiddenHint = document.getElementById(
+  "toggle-hidden-hint"
+) as HTMLParagraphElement | null;
+const statusDot = document.getElementById(
+  "status-dot"
+) as HTMLSpanElement | null;
+const statusText = document.getElementById(
+  "status-text"
+) as HTMLSpanElement | null;
+const lastUpdatedEl = document.getElementById(
+  "last-updated"
+) as HTMLSpanElement | null;
+const authBanner = document.getElementById(
+  "auth-banner"
+) as HTMLDivElement | null;
+const activeCountBadge = document.getElementById(
+  "active-count-badge"
+) as HTMLSpanElement | null;
+const campaignsList = document.getElementById(
+  "campaigns-list"
+) as HTMLDivElement | null;
+const campaignsEmpty = document.getElementById(
+  "campaigns-empty"
+) as HTMLDivElement | null;
+const filteringBadge = document.getElementById(
+  "filtering-badge"
+) as HTMLSpanElement | null;
 const notificationsBadge = document.getElementById(
   "notifications-badge"
 ) as HTMLSpanElement | null;
+
+let activeTabId: number | null = null;
+let pageStatus: PageStatusResponse | null = null;
+let tabState: TabState = "not_twitch";
+let isRefreshing = false;
+let isTogglingHidden = false;
+let transientErrorMessage: string | null = null;
 
 function setBadge(el: HTMLElement | null, enabled: boolean): void {
   if (!el) {
     return;
   }
   el.textContent = enabled ? "On" : "Off";
-  el.classList.toggle("on", Boolean(enabled));
+  el.classList.toggle("on", enabled);
 }
 
-function setStatus(text: string, stateClass: string): void {
+function setStatus(text: string, stateClass: "" | "active" | "warning"): void {
   if (statusText) {
     statusText.textContent = text;
   }
@@ -44,43 +101,419 @@ function setStatus(text: string, stateClass: string): void {
   }
 }
 
-async function loadSettingsSummary(): Promise<void> {
-  const settings = (await chrome.storage.sync.get(
-    DEFAULT_SETTINGS
-  )) as Partial<LegacySettings>;
-  setBadge(filteringBadge, Boolean(settings.enableFiltering));
-  setBadge(notificationsBadge, Boolean(settings.enableNotifications));
+function renderToggleHiddenControl(): void {
+  if (!toggleHiddenBtn || !toggleHiddenHint) {
+    return;
+  }
+
+  const canToggle =
+    tabState === "campaigns" &&
+    activeTabId !== null &&
+    pageStatus !== null &&
+    pageStatus.hiddenCount > 0;
+
+  if (canToggle && pageStatus) {
+    const count = pageStatus.hiddenCount;
+    toggleHiddenBtn.disabled = isTogglingHidden;
+    toggleHiddenBtn.classList.toggle("is-active", pageStatus.tempShowHidden);
+    toggleHiddenBtn.textContent = pageStatus.tempShowHidden
+      ? `Re-hide ignored (${count})`
+      : `Temporarily show hidden (${count})`;
+    toggleHiddenHint.textContent = "";
+    toggleHiddenHint.hidden = true;
+    return;
+  }
+
+  toggleHiddenBtn.disabled = true;
+  toggleHiddenBtn.classList.remove("is-active");
+  toggleHiddenBtn.textContent = "Temporarily show hidden (0)";
+
+  let hintText = "Open /drops/campaigns to reveal hidden rows.";
+  if (tabState === "needs_reload") {
+    hintText = "Reload the Twitch tab to activate controls.";
+  } else if (tabState === "campaigns") {
+    hintText = "No ignored campaigns hidden on this page.";
+  }
+
+  toggleHiddenHint.textContent = hintText;
+  toggleHiddenHint.hidden = false;
+}
+
+function renderBanner(cache: CampaignCache | null): void {
+  if (!authBanner) {
+    return;
+  }
+
+  authBanner.className = "banner";
+
+  if (transientErrorMessage) {
+    authBanner.classList.add("error");
+    authBanner.replaceChildren(document.createTextNode(transientErrorMessage));
+    authBanner.hidden = false;
+    return;
+  }
+
+  if (cache?.authState === "logged_out") {
+    authBanner.classList.add("warning");
+    const prefix = document.createTextNode(
+      "Log in to Twitch to refresh Drops progress. "
+    );
+    const loginLink = document.createElement("a");
+    loginLink.className = "banner-link";
+    loginLink.href = TWITCH_LOGIN_URL;
+    loginLink.target = "_blank";
+    loginLink.rel = "noopener noreferrer";
+    loginLink.textContent = "Log in";
+    authBanner.replaceChildren(prefix, loginLink);
+    authBanner.hidden = false;
+    return;
+  }
+
+  if (cache?.authState === "error") {
+    authBanner.classList.add("error");
+    const message =
+      cache.errorMessage?.trim() ||
+      "Failed to refresh Twitch Drops campaigns.";
+    authBanner.replaceChildren(document.createTextNode(message));
+    authBanner.hidden = false;
+    return;
+  }
+
+  authBanner.replaceChildren();
+  authBanner.hidden = true;
+}
+
+function buildWatchUrl(
+  item: EvaluatedCampaign,
+  matchedPref: GamePreference | undefined
+): string {
+  const slug = (item.campaign.gameSlug || matchedPref?.slug || "").trim();
+  if (slug) {
+    return `https://www.twitch.tv/directory/category/${encodeURIComponent(slug)}?filter=drops`;
+  }
+  return `https://www.twitch.tv/search?term=${encodeURIComponent(item.campaign.gameName)}`;
+}
+
+function createPill(text: string, variantClass?: string): HTMLSpanElement {
+  const pill = document.createElement("span");
+  pill.className = variantClass ? `tdt-pill ${variantClass}` : "tdt-pill";
+  pill.textContent = text;
+  return pill;
+}
+
+function createCampaignCard(
+  item: EvaluatedCampaign,
+  prefs: Record<string, GamePreference>
+): HTMLDivElement {
+  const matchedPref = matchGamePreference(
+    { id: item.campaign.gameId, name: item.campaign.gameName },
+    prefs
+  );
+
+  const card = document.createElement("div");
+  card.className = "campaign-card";
+  card.setAttribute("role", "button");
+  card.tabIndex = 0;
+
+  if (item.shouldGlowExpiring) {
+    card.classList.add("tdt-glow-expiring");
+  }
+  if (item.shouldDim) {
+    card.classList.add("tdt-dimmed");
+  }
+
+  const main = document.createElement("div");
+  main.className = "campaign-card-main";
+
+  const gameTitle = document.createElement("div");
+  gameTitle.className = "campaign-game";
+  if (item.shouldGlowFollowed) {
+    gameTitle.classList.add("tdt-glow-followed");
+  }
+  gameTitle.textContent = item.campaign.gameName;
+  main.appendChild(gameTitle);
+
+  const campaignName = item.campaign.name.trim();
+  if (
+    campaignName.length > 0 &&
+    campaignName.toLowerCase() !== item.campaign.gameName.trim().toLowerCase()
+  ) {
+    const subtitle = document.createElement("div");
+    subtitle.className = "campaign-name";
+    subtitle.textContent = campaignName;
+    main.appendChild(subtitle);
+  }
+
+  const pillsRow = document.createElement("div");
+  pillsRow.className = "campaign-pills";
+
+  if (item.shouldDim) {
+    pillsRow.appendChild(createPill("Collected", "tdt-pill-collected"));
+  } else {
+    if (item.shouldGlowExpiring || item.isEndingSoon) {
+      pillsRow.appendChild(
+        createPill(
+          `Ends in ${formatTimeRemaining(item.msRemaining)}`,
+          "tdt-pill-urgent"
+        )
+      );
+    }
+
+    if (item.totalWatchDrops > 0) {
+      pillsRow.appendChild(
+        createPill(`${item.collectedWatchDrops}/${item.totalWatchDrops} drops`)
+      );
+    } else if (item.campaign.ignoredSubDropCount > 0) {
+      pillsRow.appendChild(createPill("Sub-only drops"));
+    }
+  }
+
+  if (pillsRow.childElementCount > 0) {
+    main.appendChild(pillsRow);
+  }
+
+  const watchBtn = document.createElement("button");
+  watchBtn.type = "button";
+  watchBtn.className = "watch-btn";
+  watchBtn.textContent = "Watch";
+  watchBtn.title = `Watch Drops-enabled ${item.campaign.gameName} streams`;
+  watchBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    void chrome.tabs.create({ url: buildWatchUrl(item, matchedPref) });
+  });
+  watchBtn.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.stopPropagation();
+    }
+  });
+
+  const openCampaign = (): void => {
+    void chrome.runtime.sendMessage({
+      type: "FOCUS_OR_OPEN_CAMPAIGNS",
+      gameKey: item.campaign.gameKey,
+      campaignId: item.campaign.id
+    });
+  };
+
+  card.addEventListener("click", openCampaign);
+  card.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      openCampaign();
+    }
+  });
+
+  card.append(main, watchBtn);
+  return card;
+}
+
+function getEmptyStateMessage(
+  prefs: Record<string, GamePreference>,
+  cache: CampaignCache | null
+): string {
+  const hasFollowedGame = Object.values(prefs).some(
+    (pref) => pref.status === "followed"
+  );
+  if (!hasFollowedGame) {
+    return "No followed games yet. Visit Drops Campaigns or open Settings to follow games.";
+  }
+  if (!cache) {
+    return "No campaign data yet. Click Refresh to scan Twitch Drops.";
+  }
+  if (cache.authState === "logged_out") {
+    return "Log in to Twitch to see active campaigns for followed games.";
+  }
+  return "No active Drops campaigns for your followed games right now.";
+}
+
+function renderCampaigns(
+  prefs: Record<string, GamePreference>,
+  cache: CampaignCache | null
+): void {
+  if (!campaignsList || !campaignsEmpty || !activeCountBadge) {
+    return;
+  }
+
+  const evaluated = evaluateAllCampaigns(cache?.campaigns ?? [], prefs);
+  const activeFollowed = getActiveFollowedCampaigns(evaluated);
+
+  activeCountBadge.textContent = String(activeFollowed.length);
+  activeCountBadge.classList.toggle("on", activeFollowed.length > 0);
+
+  if (activeFollowed.length === 0) {
+    campaignsList.replaceChildren();
+    campaignsList.hidden = true;
+    campaignsEmpty.textContent = getEmptyStateMessage(prefs, cache);
+    campaignsEmpty.hidden = false;
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const item of activeFollowed) {
+    fragment.appendChild(createCampaignCard(item, prefs));
+  }
+
+  campaignsEmpty.hidden = true;
+  campaignsList.hidden = false;
+  campaignsList.replaceChildren(fragment);
+}
+
+async function renderDataState(): Promise<void> {
+  const [settings, prefs, cache] = await Promise.all([
+    getSettings(),
+    getGamePreferences(),
+    getCampaignCache()
+  ]);
+
+  setBadge(filteringBadge, settings.enableFiltering);
+  setBadge(notificationsBadge, settings.enableNotifications);
+
+  if (lastUpdatedEl) {
+    lastUpdatedEl.textContent =
+      cache && cache.fetchedAt > 0
+        ? `Last updated ${formatRelativeTime(cache.fetchedAt)}`
+        : "Never scanned";
+  }
+
+  renderBanner(cache);
+  renderCampaigns(prefs, cache);
 }
 
 async function checkActiveTabStatus(): Promise<void> {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
 
   if (!tab?.url?.startsWith(TWITCH_ORIGIN) || tab.id === undefined) {
+    activeTabId = null;
+    pageStatus = null;
+    tabState = "not_twitch";
     setStatus("Not on twitch.tv", "");
+    renderToggleHiddenControl();
     return;
   }
+
+  activeTabId = tab.id;
 
   try {
     const response = (await chrome.tabs.sendMessage(tab.id, {
       type: "GET_PAGE_STATUS"
-    })) as { isDropsCampaignsPage?: boolean } | undefined;
-    if (response?.isDropsCampaignsPage) {
+    })) as PageStatusResponse | undefined;
+
+    if (response?.ok && response.isDropsCampaignsPage) {
+      pageStatus = response;
+      tabState = "campaigns";
       setStatus("Active on Drops Campaigns", "active");
-    } else {
+    } else if (response?.ok) {
+      pageStatus = response;
+      tabState = "other_twitch";
       setStatus("Active on twitch.tv", "active");
+    } else {
+      pageStatus = null;
+      tabState = "needs_reload";
+      setStatus("On Twitch — reload tab to activate", "warning");
     }
   } catch {
+    pageStatus = null;
+    tabState = "needs_reload";
     setStatus("On Twitch — reload tab to activate", "warning");
   }
+
+  renderToggleHiddenControl();
 }
+
+async function handleRefreshClick(): Promise<void> {
+  if (isRefreshing || !refreshBtn) {
+    return;
+  }
+
+  isRefreshing = true;
+  transientErrorMessage = null;
+  refreshBtn.disabled = true;
+  refreshIcon?.classList.add("spinning");
+
+  try {
+    const response = (await chrome.runtime.sendMessage({
+      type: "REFRESH_CAMPAIGNS"
+    })) as RefreshCampaignsResponse | undefined;
+
+    if (!response?.ok) {
+      transientErrorMessage = "Failed to refresh Twitch Drops campaigns.";
+    }
+    await renderDataState();
+  } catch (err) {
+    transientErrorMessage =
+      err instanceof Error
+        ? err.message
+        : "Failed to refresh Twitch Drops campaigns.";
+    await renderDataState();
+  } finally {
+    isRefreshing = false;
+    refreshBtn.disabled = false;
+    refreshIcon?.classList.remove("spinning");
+  }
+}
+
+async function handleToggleHiddenClick(): Promise<void> {
+  if (
+    isTogglingHidden ||
+    tabState !== "campaigns" ||
+    activeTabId === null ||
+    !pageStatus
+  ) {
+    return;
+  }
+
+  isTogglingHidden = true;
+  renderToggleHiddenControl();
+
+  try {
+    const response = (await chrome.tabs.sendMessage(activeTabId, {
+      type: "SET_TEMP_SHOW_HIDDEN",
+      enabled: !pageStatus.tempShowHidden
+    })) as PageStatusResponse | undefined;
+
+    if (response?.ok) {
+      pageStatus = response;
+      tabState = response.isDropsCampaignsPage ? "campaigns" : "other_twitch";
+    } else {
+      pageStatus = null;
+      tabState = "needs_reload";
+      setStatus("On Twitch — reload tab to activate", "warning");
+    }
+  } catch {
+    pageStatus = null;
+    tabState = "needs_reload";
+    setStatus("On Twitch — reload tab to activate", "warning");
+  } finally {
+    isTogglingHidden = false;
+    renderToggleHiddenControl();
+  }
+}
+
+refreshBtn?.addEventListener("click", () => {
+  void handleRefreshClick();
+});
 
 settingsBtn?.addEventListener("click", () => {
   chrome.runtime.openOptionsPage();
 });
 
-openCampaignsBtn?.addEventListener("click", () => {
-  void chrome.tabs.create({ url: DROPS_CAMPAIGNS_URL });
+toggleHiddenBtn?.addEventListener("click", () => {
+  void handleToggleHiddenClick();
 });
 
-void loadSettingsSummary();
+openCampaignsBtn?.addEventListener("click", () => {
+  void chrome.runtime.sendMessage({ type: "FOCUS_OR_OPEN_CAMPAIGNS" });
+});
+
+const unsubscribeStorage = onStorageChanged((_changes, areaName) => {
+  if (areaName === "sync" || areaName === "local") {
+    void renderDataState();
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  unsubscribeStorage();
+});
+
+void renderDataState();
 void checkActiveTabStatus();
