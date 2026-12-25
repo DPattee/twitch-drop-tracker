@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Twitch Drop Tracker</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup">
+      <header class="header">
+        <div class="brand">
+          <img
+            src="../../icons/icon32.png"
+            alt="Twitch Drop Tracker icon"
+            class="brand-icon"
+            width="24"
+            height="24"
+          />
+          <h1 class="brand-title">Twitch Drop Tracker</h1>
+        </div>
+        <button id="settings-btn" class="settings-btn" type="button" title="Open settings">
+          <svg
+            class="icon-gear"
+            viewBox="0 0 24 24"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="3"></circle>
+            <path
+              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+            ></path>
+          </svg>
+          <span>Settings</span>
+        </button>
+      </header>
+
+      <section class="card">
+        <div class="section-label">Page Status</div>
+        <div id="page-status" class="status-row">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-text">Checking active tab…</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-label">Current Settings</div>
+        <ul class="summary-list">
+          <li class="summary-item">
+            <span>Campaign Filtering</span>
+            <span id="filtering-badge" class="badge">—</span>
+          </li>
+          <li class="summary-item">
+            <span>Notifications</span>
+            <span id="notifications-badge" class="badge">—</span>
+          </li>
+        </ul>
+      </section>
+
+      <footer class="footer">
+        <button id="open-campaigns-btn" class="primary-btn" type="button">
+          Open Drops Campaigns
+        </button>
+      </footer>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
