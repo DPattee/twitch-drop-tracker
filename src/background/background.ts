@@ -1,25 +1,400 @@
-export {};
+import {
+  evaluateAllCampaigns,
+  getBadgeSummary
+} from "../shared/campaignEvaluator";
+import type { RuntimeRequest } from "../shared/messages";
+import { matchGamePreference } from "../shared/normalize";
+import {
+  CAMPAIGN_CACHE_KEY,
+  GAMES_META_KEY,
+  GAMES_SHARD_PREFIX,
+  SETTINGS_KEY,
+  getCampaignCache,
+  getGamePreferences,
+  getNotifiedCampaignIds,
+  getSettings,
+  markCampaignsNotified,
+  mergeGamePreferences,
+  migrateLegacySettings,
+  onStorageChanged,
+  saveCampaignCache
+} from "../shared/storage";
+import {
+  TwitchGqlError,
+  fetchActiveCampaignsAndInventory,
+  getTwitchAuthToken
+} from "../shared/twitchGql";
+import type {
+  CampaignCache,
+  CampaignSnapshot,
+  EvaluatedCampaign,
+  ExtensionSettings,
+  GamePreference
+} from "../shared/types";
 
-const DEFAULT_SETTINGS = {
-  enableFiltering: true,
-  enableNotifications: false
-};
+const SCAN_ALARM_NAME = "tdt-periodic-scan";
+const DROPS_CAMPAIGNS_URL = "https://www.twitch.tv/drops/campaigns";
+const DROPS_CAMPAIGNS_PATTERN = "https://www.twitch.tv/drops/campaigns*";
+const BADGE_COLOR_EXPIRING = "#ffb300";
+const BADGE_COLOR_DEFAULT = "#9147ff";
 
-chrome.runtime.onInstalled.addListener(async () => {
-  const existing = await chrome.storage.sync.get(DEFAULT_SETTINGS);
-  await chrome.storage.sync.set({
-    ...DEFAULT_SETTINGS,
-    ...existing
+let inFlightScan: Promise<CampaignCache> | null = null;
+
+async function configureAlarm(scanIntervalMinutes: number): Promise<void> {
+  if (!Number.isFinite(scanIntervalMinutes) || scanIntervalMinutes <= 0) {
+    await chrome.alarms.clear(SCAN_ALARM_NAME);
+    return;
+  }
+
+  await chrome.alarms.create(SCAN_ALARM_NAME, {
+    periodInMinutes: scanIntervalMinutes
   });
+}
+
+async function updateBadgeFromState(
+  campaigns?: CampaignSnapshot[],
+  prefs?: Record<string, GamePreference>
+): Promise<void> {
+  const [resolvedCampaigns, resolvedPrefs] = await Promise.all([
+    campaigns !== undefined
+      ? Promise.resolve(campaigns)
+      : getCampaignCache().then((cache) => cache?.campaigns ?? []),
+    prefs !== undefined ? Promise.resolve(prefs) : getGamePreferences()
+  ]);
+
+  const evaluated = evaluateAllCampaigns(resolvedCampaigns, resolvedPrefs);
+  const summary = getBadgeSummary(evaluated);
+
+  await Promise.all([
+    chrome.action.setBadgeText({
+      text: summary.count === 0 ? "" : String(summary.count)
+    }),
+    chrome.action.setBadgeBackgroundColor({
+      color: summary.hasExpiring ? BADGE_COLOR_EXPIRING : BADGE_COLOR_DEFAULT
+    })
+  ]);
+}
+
+async function backfillGameMetadata(
+  campaigns: CampaignSnapshot[],
+  prefs: Record<string, GamePreference>
+): Promise<Record<string, GamePreference>> {
+  const pendingUpdates = new Map<string, GamePreference>();
+
+  for (const campaign of campaigns) {
+    const matched = matchGamePreference(
+      { id: campaign.gameId, name: campaign.gameName },
+      prefs
+    );
+    if (!matched) {
+      continue;
+    }
+
+    const base = pendingUpdates.get(matched.key) ?? matched;
+    const needsGameId = Boolean(!base.twitchGameId && campaign.gameId);
+    const needsSlug = Boolean(!base.slug && campaign.gameSlug);
+
+    if (!needsGameId && !needsSlug) {
+      continue;
+    }
+
+    pendingUpdates.set(matched.key, {
+      ...base,
+      ...(needsGameId ? { twitchGameId: campaign.gameId } : {}),
+      ...(needsSlug ? { slug: campaign.gameSlug } : {}),
+      updatedAt: Date.now()
+    });
+  }
+
+  if (pendingUpdates.size === 0) {
+    return prefs;
+  }
+
+  return mergeGamePreferences(Array.from(pendingUpdates.values()));
+}
+
+async function notifyNewActiveCampaigns(
+  evaluated: EvaluatedCampaign[],
+  settings: ExtensionSettings
+): Promise<void> {
+  if (!settings.enableNotifications) {
+    return;
+  }
+
+  const notified = await getNotifiedCampaignIds();
+  const newlyDiscovered = evaluated.filter(
+    (item) =>
+      item.preference === "followed" &&
+      item.campaign.status === "ACTIVE" &&
+      item.hasUncollected &&
+      !(item.campaign.id in notified)
+  );
+
+  if (newlyDiscovered.length === 0) {
+    return;
+  }
+
+  const notifiedIds: string[] = [];
+  for (const item of newlyDiscovered) {
+    const remaining = item.totalWatchDrops - item.collectedWatchDrops;
+    const dropLabel = remaining === 1 ? "drop" : "drops";
+    const message = item.campaign.name
+      ? `${item.campaign.name} — ${remaining} watch ${dropLabel} available`
+      : `${remaining} watch ${dropLabel} available`;
+
+    try {
+      await chrome.notifications.create(item.campaign.id, {
+        type: "basic",
+        iconUrl: "icons/icon128.png",
+        title: `Active Twitch Drop: ${item.campaign.gameName}`,
+        message
+      });
+      notifiedIds.push(item.campaign.id);
+    } catch {
+      // Ignore notification delivery errors without marking unshown IDs as notified.
+    }
+  }
+
+  if (notifiedIds.length > 0) {
+    await markCampaignsNotified(notifiedIds);
+  }
+}
+
+async function sendTabMessageSafe(
+  tabId: number,
+  message: RuntimeRequest
+): Promise<void> {
+  try {
+    await chrome.tabs.sendMessage(tabId, message);
+  } catch {
+    // Ignore missing-receiver errors (e.g., tab still loading or no content script).
+  }
+}
+
+async function notifyOpenCampaignsTabs(fetchedAt: number): Promise<void> {
+  const tabs = await chrome.tabs.query({ url: DROPS_CAMPAIGNS_PATTERN });
+  await Promise.all(
+    tabs
+      .filter((tab): tab is chrome.tabs.Tab & { id: number } => tab.id !== undefined)
+      .map((tab) =>
+        sendTabMessageSafe(tab.id, {
+          type: "CAMPAIGN_DATA_UPDATED",
+          fetchedAt
+        })
+      )
+  );
+}
+
+async function focusOrOpenCampaigns(
+  gameKey?: string,
+  campaignId?: string
+): Promise<void> {
+  const tabs = await chrome.tabs.query({ url: DROPS_CAMPAIGNS_PATTERN });
+  const existing = tabs.find(
+    (tab): tab is chrome.tabs.Tab & { id: number } => tab.id !== undefined
+  );
+
+  if (existing) {
+    if (existing.windowId !== undefined) {
+      await chrome.windows.update(existing.windowId, { focused: true });
+    }
+    await chrome.tabs.update(existing.id, { active: true });
+    if (gameKey) {
+      await sendTabMessageSafe(existing.id, {
+        type: "SCROLL_TO_GAME",
+        gameKey,
+        ...(campaignId ? { campaignId } : {})
+      });
+    }
+    return;
+  }
+
+  const targetUrl = gameKey
+    ? `${DROPS_CAMPAIGNS_URL}#tdt-game=${encodeURIComponent(gameKey)}`
+    : DROPS_CAMPAIGNS_URL;
+  await chrome.tabs.create({ url: targetUrl });
+}
+
+async function executeCampaignScan(_trigger: "manual" | "alarm"): Promise<CampaignCache> {
+  const token = await getTwitchAuthToken();
+  if (!token) {
+    const cache: CampaignCache = {
+      fetchedAt: Date.now(),
+      source: "gql",
+      authState: "logged_out",
+      errorMessage: "Not logged in to Twitch.",
+      campaigns: []
+    };
+    await saveCampaignCache(cache);
+    await updateBadgeFromState([]);
+    await notifyOpenCampaignsTabs(cache.fetchedAt);
+    return cache;
+  }
+
+  try {
+    const campaigns = await fetchActiveCampaignsAndInventory(token);
+    const cache: CampaignCache = {
+      fetchedAt: Date.now(),
+      source: "gql",
+      authState: "authenticated",
+      campaigns
+    };
+    await saveCampaignCache(cache);
+
+    const [settings, initialPrefs] = await Promise.all([
+      getSettings(),
+      getGamePreferences()
+    ]);
+    const prefs = await backfillGameMetadata(campaigns, initialPrefs);
+    const evaluated = evaluateAllCampaigns(campaigns, prefs);
+
+    await updateBadgeFromState(campaigns, prefs);
+    await notifyNewActiveCampaigns(evaluated, settings);
+    await notifyOpenCampaignsTabs(cache.fetchedAt);
+    return cache;
+  } catch (err) {
+    if (err instanceof TwitchGqlError && err.authState === "logged_out") {
+      const cache: CampaignCache = {
+        fetchedAt: Date.now(),
+        source: "gql",
+        authState: "logged_out",
+        errorMessage: err.message,
+        campaigns: []
+      };
+      await saveCampaignCache(cache);
+      await updateBadgeFromState([]);
+      await notifyOpenCampaignsTabs(cache.fetchedAt);
+      return cache;
+    }
+
+    const previous = await getCampaignCache();
+    const errorMessage =
+      err instanceof Error
+        ? err.message
+        : "Failed to refresh Twitch Drops campaigns.";
+    const cache: CampaignCache = {
+      fetchedAt: Date.now(),
+      source: "gql",
+      authState: "error",
+      errorMessage,
+      campaigns: previous?.campaigns ?? []
+    };
+    await saveCampaignCache(cache);
+    await updateBadgeFromState(cache.campaigns);
+    await notifyOpenCampaignsTabs(cache.fetchedAt);
+    return cache;
+  }
+}
+
+export function runCampaignScan(
+  trigger: "manual" | "alarm"
+): Promise<CampaignCache> {
+  if (inFlightScan) {
+    return inFlightScan;
+  }
+
+  inFlightScan = executeCampaignScan(trigger).finally(() => {
+    inFlightScan = null;
+  });
+  return inFlightScan;
+}
+
+async function initializeServiceWorker(): Promise<void> {
+  const settings = await migrateLegacySettings();
+  await configureAlarm(settings.scanIntervalMinutes);
+  await updateBadgeFromState();
+}
+
+async function handleNotificationClick(notificationId: string): Promise<void> {
+  const cache = await getCampaignCache();
+  const campaign = cache?.campaigns.find((item) => item.id === notificationId);
+  if (campaign) {
+    await focusOrOpenCampaigns(campaign.gameKey, campaign.id);
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  void initializeServiceWorker();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  void initializeServiceWorker();
+});
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === SCAN_ALARM_NAME) {
+    void runCampaignScan("alarm");
+  }
+});
+
+chrome.notifications.onClicked.addListener((notificationId) => {
+  void handleNotificationClick(notificationId);
 });
 
 chrome.runtime.onMessage.addListener(
-  (message: { type?: string }, _sender, sendResponse) => {
-    if (message?.type === "OPEN_SETTINGS") {
+  (message: RuntimeRequest, _sender, sendResponse) => {
+    if (!message || typeof message.type !== "string") {
+      return false;
+    }
+
+    if (message.type === "REFRESH_CAMPAIGNS") {
+      void runCampaignScan("manual")
+        .then((cache) => {
+          sendResponse({ ok: true, cache });
+        })
+        .catch((err) => {
+          const fallbackCache: CampaignCache = {
+            fetchedAt: Date.now(),
+            source: "gql",
+            authState: "error",
+            errorMessage:
+              err instanceof Error ? err.message : "Failed to refresh campaigns.",
+            campaigns: []
+          };
+          sendResponse({ ok: true, cache: fallbackCache });
+        });
+      return true;
+    }
+
+    if (message.type === "FOCUS_OR_OPEN_CAMPAIGNS") {
+      void focusOrOpenCampaigns(message.gameKey, message.campaignId)
+        .then(() => {
+          sendResponse({ ok: true });
+        })
+        .catch(() => {
+          sendResponse({ ok: true });
+        });
+      return true;
+    }
+
+    if (message.type === "OPEN_SETTINGS") {
       chrome.runtime.openOptionsPage();
       sendResponse({ ok: true });
       return false;
     }
+
     return false;
   }
 );
+
+onStorageChanged((changes, areaName) => {
+  if (areaName === "sync") {
+    if (SETTINGS_KEY in changes) {
+      void getSettings().then((settings) =>
+        configureAlarm(settings.scanIntervalMinutes)
+      );
+    }
+
+    const prefsChanged =
+      GAMES_META_KEY in changes ||
+      Object.keys(changes).some((key) => key.startsWith(GAMES_SHARD_PREFIX));
+    if (prefsChanged) {
+      void updateBadgeFromState();
+    }
+    return;
+  }
+
+  if (areaName === "local" && CAMPAIGN_CACHE_KEY in changes) {
+    void updateBadgeFromState();
+  }
+});
