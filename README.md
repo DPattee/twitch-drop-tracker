@@ -25,5 +25,5 @@ This extension uses plain HTML, CSS, and JavaScript (Manifest V3) with no build 
 
 ## Status
 
-This project is in early development.
+This project is in early development. See [docs/DESIGN.md](docs/DESIGN.md) for the approved architecture, data contracts, and phased implementation plan.
 

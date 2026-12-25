@@ -1,0 +1,524 @@
+# Twitch Drop Tracker — Design & Implementation Specification
+
+| Field | Value |
+|---|---|
+| **Project** | `twitch-drop-tracker` (Chrome Extension, Manifest V3) |
+| **Target Version** | `0.2.0` (baseline scaffold: `0.1.0` at commit `177c2e7`) |
+| **Status** | Approved Design — Implementation Pending |
+| **Toolchain** | TypeScript (strict) · `esbuild` · Vitest · `jsdom` · `@types/chrome` |
+| **Build Output** | `dist/` (loaded unpacked in `chrome://extensions`) |
+| **Visual Overview** | [Spacefast Design Plan](https://twitch-drop-tracker-design-implementation-plan.space.fast/) *(private team Space)* |
+| **Last Updated** | 2026-12-25 |
+
+---
+
+## Orchestrator Execution Protocol
+
+> **How future Antigravity Orchestrator conversations should work through this document:**
+
+1. **Read Sections 1–3 before touching code.** Section 1 locks the requirements and architectural invariants. Section 2 locks the exact TypeScript interfaces, storage keys, GQL contracts, and CSS classes. Do not re-debate decided items unless a Section 6 trigger occurs.
+2. **Execute strictly in dependency order:**
+   - **Sequential spine:** `Phase 0` → `Phase 1`
+   - **Parallelizable after Phase 1:** `Phase 2` (GQL + Service Worker) and `Phase 3` (DOM Parser + Content Script) touch disjoint files and may run concurrently via subagents.
+   - **Parallelizable after Phase 1 (verify against Phase 2 & 3 message contracts):** `Slice 4A` (Popup UI) and `Slice 4B` (Settings Page) touch disjoint files and may run concurrently.
+   - **Final gate:** `Phase 5` (Clean build, full test pass, manual Chrome QA matrix).
+3. **One phase/slice per unit of work.** Run that slice's exact **Exit Gate Commands** and confirm exit code `0` before marking it complete in the **Progress Tracker** (Section 3.2).
+4. **Update checkboxes in `docs/DESIGN.md` as slices land** so the next Orchestrator session can resume cleanly from the first unchecked slice.
+5. **Respect repository hygiene:**
+   - Never delete/modify unrelated files.
+   - Never add dependencies not listed in Phase 0 without user confirmation.
+   - Never commit or push automatically unless the user asks in that conversation.
+6. **When blocked, stop and re-plan.** If any condition in **Section 6 (Hard Stops & Re-plan Triggers)** occurs, stop immediately and report the finding instead of improvising a workaround.
+
+---
+
+## 1. Requirements & Locked Invariants
+
+### 1.1 Functional Requirements
+
+| ID | User Goal | Acceptance Criteria |
+|---|---|---|
+| `REQ-01` | When the Campaigns page is open, automatically hide rows for games marked as `hide` / `ignore` | On `https://www.twitch.tv/drops/campaigns`, when `enableFiltering === true`, every campaign row matching an `ignored` game receives `.tdt-hidden-row` (`display: none !important`). Persists across reloads and SPA navigations. |
+| `REQ-02` | For each game row, have a `follow / ignore` control | Every campaign row renders two compact, mutually exclusive game-level toggle buttons (`Follow`/`Following` and `Ignore`/`Ignored` or `Un-ignore`). Clicking either stops propagation/default so Twitch's accordion never toggles, updates sharded `chrome.storage.sync`, and re-reconciles immediately. |
+| `REQ-03` | Plugin menu has a “temporarily show hidden” button that only lasts until the page is refreshed | Popup displays `Temporarily show hidden (N)` when on `/drops/campaigns` with `hiddenCount > 0`. Toggling sends `SET_TEMP_SHOW_HIDDEN` to the active tab. Revealed rows get `.tdt-temp-revealed` (dashed border + `Hidden` pill + `Un-ignore`). State lives strictly in memory (`tempShowHidden`) inside the content script — never persisted — and resets to `false` on reload or leaving `/drops/campaigns`. |
+| `REQ-04` | Plugin menu has a Settings page listing all followed and ignored games with `un-follow` / `un-ignore` buttons | Dedicated `options.html` tab opened from the popup **Settings** button. Instant auto-save, shared search filter, manual “Add game” input, separate **Followed Games** and **Ignored Games** lists with `Un-follow` / `Un-ignore` (+ secondary Move action), inline **Undo** toast on removal, JSON import/export, and live sync via `chrome.storage.onChanged`. |
+| `REQ-05` | `followed` items with an open campaign appear in the plugin menu list | Popup renders active (`status === "ACTIVE"`) campaigns for `followed` games, sorted: ending `<48h` & uncollected → other uncollected → all collected / neutral at bottom. Clicking a card focuses/opens `/drops/campaigns` scrolled to that game; secondary **Watch** icon opens Drops-enabled streams (`https://www.twitch.tv/directory/category/<slug>?filter=drops`, search fallback if slug absent). |
+| `REQ-06` | A `refresh` button in the plugin menu scans the Campaigns page for `followed` entries without loading the Campaigns page in a browser tab | Clicking **Refresh** sends `REFRESH_CAMPAIGNS` to the service worker, which queries `https://gql.twitch.tv/gql` using Twitch's `auth-token` cookie (no tab opened), caches snapshot in `chrome.storage.local`, updates the toolbar badge, and notifies open `/drops/campaigns` tabs. Periodic `chrome.alarms` scan (default 30 min) uses the same code path. |
+| `REQ-07` | If a `followed` game has an active campaign with an item not yet collected, its name should glow | Apply `.tdt-glow-followed` (purple text-glow) to the game name in **both** the popup list and `/drops/campaigns`. Suppressed if `allCollected === true`. |
+| `REQ-08` | Game campaigns where all items are collected should be dimmed | Apply `.tdt-dimmed` (~45% opacity, hover raises readability) and a `Collected` pill in **both** the popup list and `/drops/campaigns`. Suppresses both glows. |
+| `REQ-09` | Game campaigns with uncollected items ending in the next 48 hours should glow | Apply `.tdt-glow-expiring` (warm amber/orange border & box-shadow glow) and an amber `Ends in Xh` pill in **both** the popup list and `/drops/campaigns` when `hasUncollected && 0 < msRemaining <= 48h`. Stacks cleanly with `REQ-07` when a followed game is also ending soon. |
+
+### 1.2 Locked Architectural Invariants
+
+- **Hybrid data strategy:** Twitch web GraphQL API (`gql.twitch.tv/gql`) via the logged-in session cookie is primary for background Refresh, collected-item status, and exact end times. DOM parsing on `/drops/campaigns` is the fallback for row discovery, hiding, and visible end-date parsing when GQL is unavailable or the user is logged out.
+- **Collected-drop definition:**
+  - Evaluate **watch-time drops (`timeBasedDrops`) only**. Subscription-only / `eventBasedDrops` are excluded from collected math (`ignoredSubDropCount` is informational only).
+  - A watch-time drop counts as **collected** when **any** of the following holds:
+    1. `isClaimed === true`, **OR**
+    2. `currentMinutesWatched >= requiredMinutesWatched` (100% earned & ready to claim), **OR**
+    3. Every benefit ID in `benefitEdges[].benefit.id` appears in `Inventory.gameEventDrops` with `lastAwardedAt >= campaign.startAt`.
+  - **Zero watch-drop neutrality:** If `totalWatchDrops === 0` (e.g., sub-only campaign), then `hasUncollected = false`, `allCollected = false`, `shouldDim = false`, and both glows are `false`.
+- **Game-level preference scope:** `followed` and `ignored` are tracked **per game**, not per individual campaign, and are mutually exclusive.
+- **48-hour threshold:** `ENDING_SOON_MS = 48 * 60 * 60 * 1000` (`172_800_000`). Triggers only when `hasUncollected === true` and `0 < msRemaining <= ENDING_SOON_MS`.
+- **Visual precedence & stacking:**
+  - `allCollected === true` → `.tdt-dimmed` only (both glows forced `false`).
+  - `hasUncollected === true`: `.tdt-glow-followed` (if followed) and `.tdt-glow-expiring` (if `isEndingSoon`) apply independently and **stack** when both are true.
+- **Storage boundaries:**
+  - `chrome.storage.sync`: `ExtensionSettings` + sharded `GamePreference[]` records (each shard strictly `<= 6500` UTF-8 bytes to stay safely beneath Chrome's `8192`-byte `QUOTA_BYTES_PER_ITEM` limit).
+  - `chrome.storage.local`: `CampaignCache` + `tdt_notified_campaigns` (pruned after 30 days). Never store campaign snapshots or notification maps in `sync`.
+  - Legacy `v0.1.0` migration: On first read/install, migrate top-level `enableFiltering` and `enableNotifications` keys into `tdt_settings` if `tdt_settings` is absent.
+- **Permissions & security invariants:**
+  - `permissions`: `["storage", "cookies", "alarms", "notifications"]`
+  - `host_permissions`: `["https://www.twitch.tv/*", "https://gql.twitch.tv/*"]`
+  - Do **NOT** request broad `"tabs"` permission (`host_permissions` for `https://www.twitch.tv/*` already grants Twitch tab URL access).
+  - Never log, persist, or send Twitch's `auth-token` cookie anywhere except the `Authorization: OAuth <token>` header to `https://gql.twitch.tv/gql`.
+  - Never render untrusted Twitch text with `innerHTML`; always use `textContent` and DOM APIs.
+- **Toolchain & bundle rules:**
+  - TypeScript (`strict: true`, `target: "ES2022"`, `moduleResolution: "bundler"`).
+  - `esbuild` outputs to `dist/` (`background.js` as ESM with `"type": "module"`, `content.js` as **IIFE** for MV3 content-script compatibility, `popup/popup.js` and `options/options.js` as ESM).
+  - Vitest runs pure unit and `jsdom` tests without touching Chrome runtime.
+
+---
+
+## 2. Canonical Contracts
+
+### 2.1 Domain Types (`src/shared/types.ts`)
+
+```ts
+export type GamePreferenceStatus = "followed" | "ignored";
+
+export interface GamePreference {
+  /** Normalized key derived from displayName via normalizeGameKey(). */
+  key: string;
+  /** Human-readable display name shown in Popup and Settings. */
+  displayName: string;
+  status: GamePreferenceStatus;
+  /** Backfilled from Twitch GQL when matched; checked first during lookup. */
+  twitchGameId?: string;
+  /** Twitch directory slug (e.g. "valorant") for Drops-enabled Watch links. */
+  slug?: string;
+  updatedAt: number;
+}
+
+export interface ExtensionSettings {
+  enableFiltering: boolean;
+  enableNotifications: boolean;
+  /** Background polling interval in minutes (0 = manual only). Default: 30. */
+  scanIntervalMinutes: number;
+}
+
+export interface WatchDropStatus {
+  id: string;
+  name: string;
+  requiredMinutesWatched: number;
+  currentMinutesWatched: number;
+  isClaimed: boolean;
+  /** True when isClaimed || currentMinutesWatched >= requiredMinutesWatched || benefitAwarded. */
+  isCollected: boolean;
+}
+
+export interface CampaignSnapshot {
+  id: string;
+  name: string;
+  status: "ACTIVE" | "UPCOMING" | "EXPIRED";
+  gameId: string;
+  gameKey: string;
+  gameName: string;
+  gameSlug?: string;
+  boxArtUrl?: string;
+  startAt: string; // ISO-8601
+  endAt: string;   // ISO-8601
+  /** Watch-time drops only; subscription-only drops are excluded. */
+  watchDrops: WatchDropStatus[];
+  /** Informational count of excluded sub-only / event-based drops. */
+  ignoredSubDropCount: number;
+}
+
+export interface EvaluatedCampaign {
+  campaign: CampaignSnapshot;
+  preference: GamePreferenceStatus | "neutral";
+  totalWatchDrops: number;
+  collectedWatchDrops: number;
+  hasUncollected: boolean;
+  allCollected: boolean;
+  msRemaining: number;
+  /** hasUncollected && msRemaining > 0 && msRemaining <= 48h. */
+  isEndingSoon: boolean;
+  /** preference === "followed" && hasUncollected. */
+  shouldGlowFollowed: boolean;
+  /** isEndingSoon. */
+  shouldGlowExpiring: boolean;
+  /** allCollected && totalWatchDrops > 0. */
+  shouldDim: boolean;
+}
+
+export interface CampaignCache {
+  fetchedAt: number;
+  source: "gql" | "dom";
+  authState: "authenticated" | "logged_out" | "error";
+  errorMessage?: string;
+  campaigns: CampaignSnapshot[];
+}
+
+export interface GamesMeta {
+  version: 2;
+  shardCount: number;
+  updatedAt: number;
+}
+
+export interface BadgeSummary {
+  count: number;
+  hasExpiring: boolean;
+}
+
+export interface BackupPayload {
+  version: 2;
+  exportedAt: string;
+  settings: ExtensionSettings;
+  games: GamePreference[];
+}
+```
+
+### 2.2 Runtime & Tab Message Union (`src/shared/messages.ts`)
+
+```ts
+import type { CampaignCache } from "./types";
+
+export interface PageStatusResponse {
+  ok: true;
+  url: string;
+  pathname: string;
+  isDropsCampaignsPage: boolean;
+  hiddenCount: number;
+  visibleCount: number;
+  tempShowHidden: boolean;
+}
+
+export type RuntimeRequest =
+  | { type: "GET_PAGE_STATUS" }
+  | { type: "SET_TEMP_SHOW_HIDDEN"; enabled: boolean }
+  | { type: "SCROLL_TO_GAME"; gameKey: string; campaignId?: string }
+  | { type: "REFRESH_CAMPAIGNS" }
+  | { type: "CAMPAIGN_DATA_UPDATED"; fetchedAt: number }
+  | { type: "FOCUS_OR_OPEN_CAMPAIGNS"; gameKey?: string; campaignId?: string }
+  | { type: "OPEN_SETTINGS" };
+```
+
+### 2.3 Storage Key Contract (`src/shared/storage.ts`)
+
+| Storage Area | Key | Value Type | Notes |
+|---|---|---|---|
+| `sync` | `tdt_settings` | `ExtensionSettings` | Defaults: `{ enableFiltering: true, enableNotifications: false, scanIntervalMinutes: 30 }` |
+| `sync` | `tdt_games_meta` | `GamesMeta` | `{ version: 2, shardCount, updatedAt }` |
+| `sync` | `tdt_games_<index>` | `GamePreference[]` | 0-indexed shards; each UTF-8 serialized item `<= 6500` bytes; remove tail shards where `index >= shardCount` |
+| `local` | `tdt_campaign_cache` | `CampaignCache` | Written by service worker on every scan |
+| `local` | `tdt_notified_campaigns` | `Record<string, number>` | `campaignId -> notifiedAtMs`; entries older than 30 days are pruned on write |
+
+Legacy `v0.1.0` keys to migrate (and leave readable or remove after successful write):
+- `enableFiltering` (boolean)
+- `enableNotifications` (boolean)
+
+### 2.4 Twitch GraphQL Contract (`src/shared/twitchGql.ts`)
+
+- **Endpoint:** `POST https://gql.twitch.tv/gql`
+- **Headers:**
+  - `Client-Id: kimne78kx3ncx6brgo4mv6wki5h1ko` (Twitch's public web client ID)
+  - `Authorization: OAuth <auth-token>` (from `chrome.cookies.get({ url: "https://www.twitch.tv", name: "auth-token" })`)
+  - `Content-Type: application/json`
+- **Stage 1 (single batched POST of 2 operations):**
+  1. `ViewerDropsDashboard` — active campaigns list (id, name, status, game `{ id, name, slug, boxArtURL }`, `startAt`, `endAt`, `owner`, `self`).
+  2. `Inventory` — `currentUser.inventory { dropCampaignsInProgress { ... timeBasedDrops ... } gameEventDrops { id, lastAwardedAt } }`.
+- **Stage 2 (batched POSTs of up to 25 operations per request):**
+  - For every `ACTIVE` campaign in Stage 1 that is **not** already fully expanded in `dropCampaignsInProgress`, request `DropCampaignDetails` (`channelLogin` / `dropID`) to retrieve its complete `timeBasedDrops` and `eventBasedDrops` definitions.
+- **Error classification:**
+  - Missing `auth-token` cookie, HTTP `401`, or GQL error message indicating unauthenticated/invalid token → `authState: "logged_out"`.
+  - Network failure, non-2xx (non-401), invalid JSON, or missing expected root shapes → `authState: "error"` with human-readable `errorMessage`.
+
+### 2.5 CSS Class & Theme Token Contract (`content.css` & `popup.css`)
+
+| Class | Meaning | Visual Spec |
+|---|---|---|
+| `.tdt-hidden-row` | Ignored game while filtering on & `!tempShowHidden` | `display: none !important;` |
+| `.tdt-temp-revealed` | Ignored game while `tempShowHidden === true` | Dashed border (`1px dashed rgba(173, 173, 184, 0.55)`), `opacity: 0.78` |
+| `.tdt-glow-followed` | Followed + active + uncollected watch-time drops (`REQ-07`) | Applied to game name: `color: #e4ccff; text-shadow: 0 0 8px rgba(169, 112, 255, 0.95), 0 0 18px rgba(145, 71, 255, 0.55);` |
+| `.tdt-glow-expiring` | Uncollected watch-time drops + `<= 48h` left (`REQ-09`) | Applied to row/card: `border: 1px solid rgba(255, 179, 0, 0.85) !important; box-shadow: 0 0 12px rgba(255, 160, 0, 0.45), inset 0 0 10px rgba(255, 160, 0, 0.12);` |
+| `.tdt-dimmed` | All watch-time drops collected (`REQ-08`) | `opacity: 0.45; filter: saturate(0.5);` (`:hover { opacity: 0.78; }`); suppresses both glows |
+| `.tdt-pill` / `.tdt-pill-urgent` / `.tdt-pill-collected` / `.tdt-pill-hidden` | Status pills | Compact `999px` badges for drop count (`1/3 drops`), `Ends in Xh`, `Collected`, and `Hidden` |
+| `.tdt-focus-pulse` | Scroll target feedback from popup click / notification | Short keyframe purple ring pulse on the target row |
+
+---
+
+## 3. Dependency Graph & Progress Tracker
+
+### 3.1 Phase Dependency Graph
+
+```mermaid
+flowchart LR
+  P0["Phase 0\nTooling & Manifest"] --> P1["Phase 1\nShared Core & Tests"]
+  P1 --> P2["Phase 2\nGQL Client & Service Worker"]
+  P1 --> P3["Phase 3\nDOM Parser & Content Script"]
+  P2 --> P4A["Slice 4A\nPopup UI"]
+  P3 --> P4A
+  P1 --> P4B["Slice 4B\nSettings Page"]
+  P4A --> P5["Phase 5\nIntegration & Manual QA"]
+  P4B --> P5
+```
+
+### 3.2 Implementation Progress Tracker
+
+Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
+
+| Status | Slice | Scope | Primary Owner | Exit Gate |
+|---|---|---|---|---|
+| `[ ]` | **Phase 0** | TypeScript + `esbuild` + Vitest + `manifest.json` + `.gitignore` + `README.md` | Sequential | `npm run typecheck && npm run build` |
+| `[ ]` | **Phase 1** | `types.ts`, `messages.ts`, `normalize.ts`, `storage.ts`, `campaignEvaluator.ts` + unit tests | Sequential | `npm run typecheck && npm test` |
+| `[ ]` | **Phase 2** | `twitchGql.ts`, `background.ts` (removes `background.js`) + `twitchGql.test.ts` | Parallelizable w/ Phase 3 | `npm run typecheck && npm test && npm run build` |
+| `[ ]` | **Phase 3** | `domParser.ts`, `content.ts`, `content.css` (removes `content.js`, `content.css`) + `domParser.test.ts` | Parallelizable w/ Phase 2 | `npm run typecheck && npm test && npm run build` |
+| `[ ]` | **Slice 4A** | `popup.html`, `popup.css`, `popup.ts` (removes `popup.js`) | Parallelizable w/ Slice 4B | `npm run typecheck && npm test && npm run build` |
+| `[ ]` | **Slice 4B** | `options.html`, `options.css`, `options.ts` (removes `options.js`) | Parallelizable w/ Slice 4A | `npm run typecheck && npm test && npm run build` |
+| `[ ]` | **Phase 5** | Clean build, Chrome unpacked load, full manual QA across `REQ-01`–`REQ-09` & logged-out state | Final Gate | All automated & manual checks pass |
+
+---
+
+## 4. Detailed Phased Slices
+
+### Phase 0 — Toolchain, Build Pipeline & Manifest
+
+- **Goal:** Establish strict TypeScript, `esbuild` bundling to `dist/`, Vitest test runner, and updated MV3 `manifest.json` without breaking the repo structure.
+- **Depends On:** None (baseline `177c2e7`).
+- **Files:**
+  - `[NEW]` `package.json` — devDeps: `typescript`, `esbuild`, `vitest`, `@types/chrome`, `jsdom`. Scripts: `build`, `watch`, `typecheck`, `test`.
+  - `[NEW]` `tsconfig.json` — `strict: true`, `target: "ES2022"`, `module: "ESNext"`, `moduleResolution: "bundler"`, `noEmit: true`, `types: ["chrome", "vitest/globals"]` (or explicit imports in tests).
+  - `[NEW]` `vitest.config.ts` — include `tests/**/*.test.ts`.
+  - `[NEW]` `scripts/build.mjs` — cleans `dist/`, builds 4 entry points via `esbuild`:
+    - `src/background/background.ts` → `dist/background.js` (`format: "esm"`)
+    - `src/content/content.ts` → `dist/content.js` (`format: "iife"`)
+    - `src/popup/popup.ts` → `dist/popup/popup.js` (`format: "esm"`)
+    - `src/options/options.ts` → `dist/options/options.js` (`format: "esm"`)
+    - Supports `--watch` mode and copies `manifest.json`, `icons/`, `src/content/content.css` → `dist/content.css`, `src/popup/{popup.html,popup.css}` → `dist/popup/`, and `src/options/{options.html,options.css}` → `dist/options/`.
+  - `[NEW]` `.gitignore` — ignore `node_modules/` and `dist/`.
+  - `[MODIFY]` `manifest.json` — bump version to `0.2.0`; add `"cookies"`, `"alarms"`, `"notifications"` to `permissions`; add `"https://gql.twitch.tv/*"` to `host_permissions`; set `"background": { "service_worker": "background.js", "type": "module" }`; update paths to `content.js`, `content.css`, `popup/popup.html`, `options/options.html`.
+  - `[MODIFY]` `README.md` — document `npm install`, `npm run build`, `npm run watch`, `npm test`, and loading `dist/` in `chrome://extensions`.
+- **Note for Phase 0 build script:** Until Phases 2–4 create the `.ts` entry points, keep stub or minimal pass-through entries if validating `npm run build` in Phase 0, OR create minimal compiling `.ts` shells that Phase 2–4 populate (preferred: avoids deleting `.js` prematurely).
+- **Exit Gate Commands:**
+  ```bash
+  npm install
+  npm run typecheck
+  ```
+- **Done Criteria:** `package.json`, `tsconfig.json`, `vitest.config.ts`, `scripts/build.mjs`, `.gitignore`, and `manifest.json` are in place; `npm run typecheck` exits `0`.
+
+---
+
+### Phase 1 — Shared Core Modules & Unit Tests
+
+- **Goal:** Implement all pure domain logic, types, message contracts, and sharded `chrome.storage` wrapper with full unit-test coverage.
+- **Depends On:** Phase 0.
+- **Files:**
+  - `[NEW]` `src/shared/types.ts` — exact interfaces from Section 2.1.
+  - `[NEW]` `src/shared/messages.ts` — exact message union from Section 2.2.
+  - `[NEW]` `src/shared/normalize.ts`:
+    - `normalizeGameKey(name: string): string` — Unicode NFKD diacritic stripping, lowercase, trim, normalize punctuation/apostrophes, collapse internal whitespace.
+    - `matchGamePreference(game: { id?: string; name: string }, prefs: Record<string, GamePreference>): GamePreference | undefined` — checks `twitchGameId` match first, falls back to `normalizeGameKey(game.name)`.
+    - `formatTimeRemaining(ms: number): string` — returns `"Ended"`, `"< 1m"`, `"45m"`, `"4h 12m"`, `"1d 18h"`, `"5d"`.
+    - `formatRelativeTime(timestampMs: number, nowMs?: number): string` — returns `"just now"`, `"4m ago"`, `"2h ago"`, etc. for popup timestamp.
+  - `[NEW]` `src/shared/storage.ts`:
+    - Constants: `DEFAULT_SETTINGS`, `MAX_SHARD_BYTES = 6500`, `NOTIFIED_TTL_MS = 30 * 24 * 60 * 60 * 1000`.
+    - Pure exported helpers: `packShards(entries: GamePreference[], maxBytes?: number): GamePreference[][]`, `unpackShards(shards: GamePreference[][]): Record<string, GamePreference>`.
+    - Settings API: `getSettings()`, `saveSettings(partial)`, `resetSettings()`, legacy `v0.1.0` migration helper.
+    - Game prefs API: `getGamePreferences()`, `setGamePreference(entry)`, `removeGamePreference(key)`, `replaceAllGamePreferences(entries)`, `mergeGamePreferences(entries)` (handles tail shard cleanup via `chrome.storage.sync.remove`).
+    - Local cache API: `getCampaignCache()`, `saveCampaignCache(cache)`, `getNotifiedCampaignIds()`, `markCampaignsNotified(ids, nowMs?)`.
+    - `onStorageChanged(cb)` helper subscribing to `chrome.storage.onChanged`.
+  - `[NEW]` `src/shared/campaignEvaluator.ts` — pure functions (zero Chrome API calls):
+    - `ENDING_SOON_MS = 48 * 60 * 60 * 1000`.
+    - `evaluateCampaign(campaign, prefs, nowMs): EvaluatedCampaign`
+    - `evaluateAllCampaigns(campaigns, prefs, nowMs): EvaluatedCampaign[]`
+    - `getActiveFollowedCampaigns(evaluated): EvaluatedCampaign[]` (filtered to `preference === "followed" && status === "ACTIVE"`, sorted expiring `<48h` → other uncollected → all collected / neutral).
+    - `getBadgeSummary(evaluated): BadgeSummary` (`count` = active followed campaigns with `hasUncollected === true`, `hasExpiring` = any of those has `isEndingSoon === true`).
+  - `[NEW]` `tests/normalize.test.ts`
+  - `[NEW]` `tests/storage.test.ts` — includes 500+ synthetic games verifying every serialized shard is strictly `< 8192` bytes, stale tail shard removal, round-trip integrity, and `v0.1.0` migration using mocked `chrome.storage`.
+  - `[NEW]` `tests/campaignEvaluator.test.ts` — covers `REQ-07`/`REQ-08`/`REQ-09`: claimed vs 100% earned, sub-only drop exclusion, zero watch-drop neutrality, `47h59m` vs `48h01m` boundary, stacked glows, popup sort order, and badge summary.
+- **Exit Gate Commands:**
+  ```bash
+  npm run typecheck && npm test
+  ```
+- **Done Criteria:** All Phase 1 unit tests pass with exit code `0`.
+
+---
+
+### Phase 2 — Twitch GQL Client & Background Service Worker
+
+- **Goal:** Implement tab-free Twitch GraphQL fetching, inventory evaluation, periodic scanning via `chrome.alarms`, toolbar badge updates, desktop notifications, and runtime message routing.
+- **Depends On:** Phase 1. *(Can run in parallel with Phase 3.)*
+- **Files:**
+  - `[NEW]` `src/shared/twitchGql.ts`:
+    - `getTwitchAuthToken(): Promise<string | null>` via `chrome.cookies.get({ url: "https://www.twitch.tv", name: "auth-token" })`.
+    - `parseGqlResponses(dashboardData, inventoryData, detailsData): CampaignSnapshot[]` (pure exported parser for tests; handles `dropCampaignsInProgress` overlap, `gameEventDrops` award matching where `lastAwardedAt >= startAt`, `isClaimed || currentMinutesWatched >= requiredMinutesWatched`, and null/missing fields defensively).
+    - `fetchActiveCampaignsAndInventory(authToken: string): Promise<CampaignSnapshot[]>` — Stage 1 batched POST (`ViewerDropsDashboard` + `Inventory`), Stage 2 batched POSTs of max 25 `DropCampaignDetails` ops.
+    - Classifies failures cleanly into `logged_out` vs `error`.
+  - `[NEW]` `src/background/background.ts`
+  - `[DELETE]` `src/background.js`
+  - `[NEW]` `tests/twitchGql.test.ts` — fixture tests covering active campaigns, overlapping progress + `gameEventDrops` claims, multi-campaign games, sub-only drops, and malformed/null fields.
+- **Service Worker Behaviors:**
+  - `onInstalled` / `onStartup`: migrate defaults, configure alarm `"tdt-periodic-scan"` (`scanIntervalMinutes`, cleared when `0`), update badge from existing cache.
+  - `runCampaignScan(trigger: "manual" | "alarm"): Promise<CampaignCache>`:
+    - Deduplicates concurrent in-flight scans (shared promise).
+    - Backfills missing `twitchGameId` / `slug` on matched `GamePreference` records.
+    - Saves `CampaignCache` to `chrome.storage.local`.
+    - Updates `chrome.action.setBadgeText` & `setBadgeBackgroundColor` (`#ffb300` amber if `hasExpiring`, `#9147ff` purple otherwise, empty string when `count === 0`).
+    - When `enableNotifications === true`, creates one-time `chrome.notifications.create` per newly discovered active followed campaign with `hasUncollected === true`, recording its ID in `tdt_notified_campaigns`.
+    - Sends `CAMPAIGN_DATA_UPDATED` to open `https://www.twitch.tv/drops/campaigns*` tabs (ignoring tabs without a listening receiver).
+  - `chrome.notifications.onClicked`: focuses/opens `/drops/campaigns` scrolled to that campaign's game.
+  - Handles `REFRESH_CAMPAIGNS`, `FOCUS_OR_OPEN_CAMPAIGNS` (reuses an existing `/drops/campaigns` tab when present and sends `SCROLL_TO_GAME`, or creates a new tab with `#tdt-game=<encodedKey>`), and `OPEN_SETTINGS`.
+  - Reacts to `chrome.storage.onChanged` to immediately update badge and alarm schedule when preferences/settings change.
+- **Exit Gate Commands:**
+  ```bash
+  npm run typecheck && npm test && npm run build
+  ```
+- **Done Criteria:** `tests/twitchGql.test.ts` passes and `dist/background.js` builds cleanly as ESM.
+
+---
+
+### Phase 3 — DOM Parser & Content Script (`/drops/campaigns`)
+
+- **Goal:** Implement resilient row discovery, fallback end-date parsing, Follow/Ignore controls, row hiding, temporary reveal, purple/amber glows, dimming, and deep-link scrolling.
+- **Depends On:** Phase 1. *(Can run in parallel with Phase 2.)*
+- **Files:**
+  - `[NEW]` `src/content/domParser.ts`:
+    - `ParsedCampaignRow` type (`rowEl`, `titleEl`, `mountEl`, `gameName`, `gameKey`, `campaignName?`, `fallbackEndAt?`).
+    - `findCampaignRowElements(root: ParentNode): ParsedCampaignRow[]` — uses semantic/structural heuristics inside `main` (accordion headers/buttons with game title, box art, and date range text) avoiding volatile hashed Twitch CSS classes.
+    - `parseFallbackEndDate(text: string): string | null` — parses visible end-date ranges (e.g., `"Mon, Dec 28, 11:59 PM PST"`, locale dates) into ISO-8601 when GQL data is absent/logged out.
+  - `[NEW]` `src/content/content.ts`
+  - `[DELETE]` `src/content.js`
+  - `[NEW]` `src/content/content.css`
+  - `[DELETE]` `src/content.css`
+  - `[NEW]` `tests/domParser.test.ts` — `jsdom` fixtures verifying row discovery, game title extraction, fallback date parsing, and idempotent control mounting without duplicating buttons.
+- **Content Script Behaviors:**
+  - SPA route tracking (`popstate` + debounced `MutationObserver` ignoring mutations inside `.tdt-root` / `.tdt-row-controls`).
+  - Resets `tempShowHidden = false` on page load and whenever navigating off `/drops/campaigns`.
+  - `reconcilePage()` (100ms debounced):
+    - Loads `ExtensionSettings`, `GamePreference` map, and `CampaignCache`.
+    - Matches each DOM row to GQL `CampaignSnapshot`s (by `gameKey`, disambiguating multi-campaign games by campaign title/order), falling back to `fallbackEndAt` when GQL snapshot is missing.
+    - Applies `.tdt-hidden-row` vs `.tdt-temp-revealed` (`REQ-01`, `REQ-03`).
+    - Applies `.tdt-dimmed` (`REQ-08`), `.tdt-glow-followed` (`REQ-07`), `.tdt-glow-expiring` (`REQ-09`), and compact pills (`1/3 drops`, `Ends in Xh`, `Collected`, `Hidden`).
+    - Injects/updates idempotent `.tdt-row-controls` (`Follow`/`Following`, `Ignore`/`Un-ignore`) with `stopPropagation()` and `preventDefault()` (`REQ-02`). Never uses `innerHTML` for Twitch strings.
+  - Handles `GET_PAGE_STATUS`, `SET_TEMP_SHOW_HIDDEN`, `SCROLL_TO_GAME` (plus `#tdt-game=<key>` hash on initial arrival) with smooth scroll + `.tdt-focus-pulse`.
+  - Handles `CAMPAIGN_DATA_UPDATED` by re-running `reconcilePage()`.
+  - If cache is missing/stale on first `/drops/campaigns` visit, triggers a non-blocking `REFRESH_CAMPAIGNS` request without delaying initial DOM hiding.
+- **Exit Gate Commands:**
+  ```bash
+  npm run typecheck && npm test && npm run build
+  ```
+- **Done Criteria:** `tests/domParser.test.ts` passes and `dist/content.js` builds cleanly as IIFE alongside `dist/content.css`.
+
+---
+
+### Slice 4A — Popup Menu UI
+
+- **Goal:** Build the compact, responsive 360px popup implementing `REQ-03`, `REQ-05`, `REQ-06`, `REQ-07`, `REQ-08`, and `REQ-09`.
+- **Depends On:** Phase 1 (and message contracts from Phases 2 & 3). *(Can run in parallel with Slice 4B.)*
+- **Files:**
+  - `[MODIFY]` `src/popup/popup.html`
+  - `[MODIFY]` `src/popup/popup.css`
+  - `[NEW]` `src/popup/popup.ts`
+  - `[DELETE]` `src/popup/popup.js`
+- **UI Layout & Behaviors:**
+  - **Header:** Brand + **Refresh** button (spin animation while disabled/scanning) + **Settings** button.
+  - **Status & Page Controls:** Active tab status dot + text + `"Last updated Xm ago"` timestamp; conditional auth/error banner linking to `https://www.twitch.tv/login`; **"Temporarily show hidden (N)"** button toggling to **"Re-hide ignored (N)"** (disabled with hint when not on `/drops/campaigns` or `hiddenCount === 0`).
+  - **Active Followed Campaigns List:** Scrollable (`max-height: 280px`) list rendered via safe DOM APIs (no `innerHTML` for game/campaign names):
+    - Purple `.tdt-glow-followed` on game name when uncollected (`REQ-07`).
+    - Amber `.tdt-glow-expiring` card border + `Ends in Xh` pill when uncollected & `<48h` (`REQ-09`).
+    - `.tdt-dimmed` card + `Collected` pill when all watch-time drops collected (`REQ-08`).
+    - Clicking card sends `FOCUS_OR_OPEN_CAMPAIGNS` with `{ gameKey, campaignId }`.
+    - Secondary **Watch** button opens `https://www.twitch.tv/directory/category/<slug>?filter=drops` (fallback: Twitch search URL if `slug` absent).
+    - Distinct empty states: no followed games yet vs. no currently active campaigns for followed games.
+  - **Footer:** Compact Filtering/Notifications badges + **Open Drops Campaigns** primary button.
+  - Subscribes to `chrome.storage.onChanged` for live updates while open.
+- **Exit Gate Commands:**
+  ```bash
+  npm run typecheck && npm test && npm run build
+  ```
+- **Done Criteria:** `dist/popup/popup.html`, `dist/popup/popup.css`, and `dist/popup/popup.js` build cleanly with zero errors.
+
+---
+
+### Slice 4B — Settings Page UI
+
+- **Goal:** Build the dedicated `options.html` page implementing `REQ-04` with instant auto-save, undo, manual add, and JSON backup/restore.
+- **Depends On:** Phase 1. *(Can run in parallel with Slice 4A.)*
+- **Files:**
+  - `[MODIFY]` `src/options/options.html`
+  - `[MODIFY]` `src/options/options.css`
+  - `[NEW]` `src/options/options.ts`
+  - `[DELETE]` `src/options/options.js`
+- **UI Layout & Behaviors:**
+  - **General Settings** (instant auto-save with transient `"Saved"` indicator):
+    - Enable campaign filtering on `/drops/campaigns`
+    - Enable active campaign notifications
+    - Background scan interval selector (`0` Manual only / `15` / `30` / `60` min)
+  - **Followed & Ignored Games:**
+    - Search input filtering both lists live by display name.
+    - Manual **Add game** input with `Add to Followed` and `Add to Ignored` buttons (normalizes key via `normalizeGameKey`).
+    - Responsive two-column layout (stacked on narrow screens):
+      - **Followed Games (count):** display name, live `"Active drop"` badge if present in `tdt_campaign_cache`, `Un-follow` button, secondary `Move to Ignored` button.
+      - **Ignored Games (count):** display name, `Un-ignore` button, secondary `Move to Followed` button.
+    - Inline **Undo** toast banner whenever a game is removed.
+  - **Backup & Reset:**
+    - `Export JSON` (downloads `twitch-drop-tracker-backup.json` matching `BackupPayload`).
+    - `Import JSON` (validates schema, merges cleanly via `mergeGamePreferences`).
+    - `Reset Settings` (toggles/interval only) and separate guarded `Clear All Games` (requires inline confirmation).
+  - Subscribes to `chrome.storage.onChanged` so Follow/Ignore clicks on an open `/drops/campaigns` tab appear live.
+- **Exit Gate Commands:**
+  ```bash
+  npm run typecheck && npm test && npm run build
+  ```
+- **Done Criteria:** `dist/options/options.html`, `dist/options/options.css`, and `dist/options/options.js` build cleanly with zero errors.
+
+---
+
+### Phase 5 — Integration, Manual QA & Hardening
+
+- **Goal:** Run a clean end-to-end build and test pass, verify the extension live in Chrome against all 9 requirements, and fix any selector/GQL/CSS edge cases uncovered.
+- **Depends On:** Phases 0–3, Slice 4A, Slice 4B.
+- **Automated Gate:**
+  ```bash
+  rm -rf dist && npm run typecheck && npm test && npm run build
+  ```
+- **Manual Chrome Verification Script:**
+  1. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, select `dist/`. Confirm zero manifest/service-worker errors.
+  2. Navigate to `https://www.twitch.tv/drops/campaigns`. Confirm `Follow`/`Ignore` buttons render on each row without toggling Twitch's accordion (`REQ-02`).
+  3. Click `Ignore` on a game → row hides immediately; reload page → row remains hidden (`REQ-01`).
+  4. Open popup on `/drops/campaigns` → click **Temporarily show hidden (N)** → ignored rows reappear with dashed outline & `Hidden` badge; refresh page → hidden again (`REQ-03`).
+  5. Open **Settings** → confirm Followed and Ignored lists match, test search filter, `Un-follow` / `Un-ignore` + Undo, manual Add, JSON Export/Import, and verify changes reflect live on an open `/drops/campaigns` tab (`REQ-04`).
+  6. Close all Twitch tabs → open popup and click **Refresh** → confirm active followed campaigns populate with no tab opened, timestamp & toolbar badge update (`REQ-05`, `REQ-06`).
+  7. Click a followed campaign in popup → confirm `/drops/campaigns` opens/focuses and scrolls to that game. Click its **Watch** icon → confirm Drops-enabled directory opens (`REQ-05`).
+  8. Inspect visual states across **both** popup and `/drops/campaigns`: purple name-glow for followed + uncollected (`REQ-07`), dimmed ~45% for all watch-time collected with glows suppressed (`REQ-08`), amber glow + `Ends in Xh` pill for uncollected ending `<48h` (`REQ-09`), stacked combo when followed + `<48h`.
+  9. Test in a Chrome profile logged out of Twitch → confirm popup shows the “Log in to Twitch” banner gracefully and `/drops/campaigns` still hides ignored games via DOM fallback.
+- **Done Criteria:** Automated gate exits `0` and all 9 manual checks pass. Mark Phase 5 `[x]` in Section 3.2.
+
+---
+
+## 5. Requirement Verification Matrix
+
+| Req ID | Implementing Files | Automated Tests | Manual QA Step |
+|---|---|---|---|
+| `REQ-01` | `src/content/content.ts`, `src/content/domParser.ts`, `src/content/content.css`, `src/shared/storage.ts` | `tests/domParser.test.ts`, `tests/storage.test.ts` | Step 3 |
+| `REQ-02` | `src/content/content.ts`, `src/content/domParser.ts`, `src/content/content.css` | `tests/domParser.test.ts`, `tests/normalize.test.ts` | Step 2 |
+| `REQ-03` | `src/content/content.ts`, `src/popup/popup.ts`, `src/popup/popup.html` | — *(stateful Chrome UI)* | Step 4 |
+| `REQ-04` | `src/options/options.ts`, `src/options/options.html`, `src/options/options.css`, `src/shared/storage.ts` | `tests/storage.test.ts`, `tests/normalize.test.ts` | Step 5 |
+| `REQ-05` | `src/popup/popup.ts`, `src/background/background.ts`, `src/shared/campaignEvaluator.ts` | `tests/campaignEvaluator.test.ts` | Steps 6–7 |
+| `REQ-06` | `src/shared/twitchGql.ts`, `src/background/background.ts`, `src/popup/popup.ts` | `tests/twitchGql.test.ts` | Step 6 |
+| `REQ-07` | `src/shared/campaignEvaluator.ts`, `src/content/content.ts`, `src/content/content.css`, `src/popup/popup.ts`, `src/popup/popup.css` | `tests/campaignEvaluator.test.ts` | Step 8 |
+| `REQ-08` | `src/shared/campaignEvaluator.ts`, `src/content/content.ts`, `src/content/content.css`, `src/popup/popup.ts`, `src/popup/popup.css` | `tests/campaignEvaluator.test.ts` | Step 8 |
+| `REQ-09` | `src/shared/campaignEvaluator.ts`, `src/content/domParser.ts`, `src/content/content.ts`, `src/content/content.css`, `src/popup/popup.ts`, `src/popup/popup.css` | `tests/campaignEvaluator.test.ts`, `tests/domParser.test.ts` | Step 8 |
+
+---
+
+## 6. Hard Stops & Re-plan Triggers
+
+Stop execution and consult the user rather than improvising if any of the following occurs:
+
+1. **Twitch GQL rejection:** Live `https://gql.twitch.tv/gql` rejects raw GraphQL query bodies (e.g., enforces persisted-query SHA-256 hashes only) or requires a `Client-Integrity` header.
+2. **DOM incompatibility:** Live `https://www.twitch.tv/drops/campaigns` renders campaign rows inside Shadow DOM or uses virtualized recycling lists that break `domParser.ts` row discovery / hiding.
+3. **Sync quota / rate limiting:** Bulk imports or rapid toggling hits `chrome.storage.sync` `MAX_WRITE_OPERATIONS_PER_MINUTE` or exceeds `QUOTA_BYTES` (102,400 bytes total).
+4. **Additional permissions:** Any feature appears to require a Chrome permission outside `["storage", "cookies", "alarms", "notifications"]` or host permission outside `["https://www.twitch.tv/*", "https://gql.twitch.tv/*"]`.
+5. **Test/verification failures persisting twice:** Fix once; if the same verification fails a second time, hand back / re-plan.
