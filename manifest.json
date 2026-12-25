@@ -1,13 +1,17 @@
 {
   "manifest_version": 3,
   "name": "Twitch Drop Tracker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Filter Twitch Drops campaigns and get notified when followed games have active drops.",
   "permissions": [
-    "storage"
+    "storage",
+    "cookies",
+    "alarms",
+    "notifications"
   ],
   "host_permissions": [
-    "https://www.twitch.tv/*"
+    "https://www.twitch.tv/*",
+    "https://gql.twitch.tv/*"
   ],
   "icons": {
     "16": "icons/icon16.png",
@@ -17,7 +21,7 @@
   },
   "action": {
     "default_title": "Twitch Drop Tracker",
-    "default_popup": "src/popup/popup.html",
+    "default_popup": "popup/popup.html",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
@@ -26,7 +30,8 @@
     }
   },
   "background": {
-    "service_worker": "src/background.js"
+    "service_worker": "background.js",
+    "type": "module"
   },
   "content_scripts": [
     {
@@ -34,16 +39,16 @@
         "https://www.twitch.tv/*"
       ],
       "js": [
-        "src/content.js"
+        "content.js"
       ],
       "css": [
-        "src/content.css"
+        "content.css"
       ],
       "run_at": "document_idle"
     }
   ],
   "options_ui": {
-    "page": "src/options/options.html",
+    "page": "options/options.html",
     "open_in_tab": true
   }
 }

@@ -7,23 +7,27 @@ A Chrome extension for the [Twitch Drops Campaigns](https://www.twitch.tv/drops/
 - **Campaign Filtering**: Add filters directly to `https://www.twitch.tv/drops/campaigns` to hide games you are not interested in.
 - **Active Campaign Notifications**: Follow specific games and receive browser notifications whenever a followed game has an active Drops campaign.
 
-## Local Development & Testing
+## Local Development & Build
 
-This extension uses plain HTML, CSS, and JavaScript (Manifest V3) with no build step required.
+This extension uses strict TypeScript, `esbuild`, and Vitest (Manifest V3). Compiled output is written to `dist/`.
 
-1. Open Google Chrome and navigate to `chrome://extensions`.
-2. Toggle **Developer mode** on in the top-right corner.
-3. Click **Load unpacked** and select this repository folder (`/Users/x-caiver/github/twitch-drop-tracker`).
-4. Click the puzzle-piece Extensions icon in Chrome's toolbar and **pin** **Twitch Drop Tracker** so its icon stays visible.
-5. Click the **Twitch Drop Tracker** icon to open the popup:
-   - Verify the popup displays the current tab status and settings summary.
-   - Click **Settings** to open the options page in a new tab, toggle either checkbox, click **Save Settings**, and reopen the popup to confirm the summary updates.
-6. Visit `https://www.twitch.tv/` (or `https://www.twitch.tv/drops/campaigns`):
-   - Open DevTools Console (`Cmd+Option+J` on macOS) and confirm you see `[Twitch Drop Tracker] Active on ...`.
-   - Reopen the popup and verify the status dot turns green (`Active on twitch.tv` or `Active on Drops Campaigns`).
-7. After making code edits, click the **Reload** (circular arrow) icon on the extension card in `chrome://extensions` and refresh any open Twitch tab so the updated content script attaches.
+```bash
+npm install
+npm run build      # One-off production build into dist/
+npm run watch      # Rebuild dist/ on source and asset changes
+npm run typecheck  # Run strict TypeScript typechecking
+npm test           # Run Vitest unit tests
+```
+
+## Loading in Chrome
+
+1. Run `npm run build` to generate the `dist/` directory.
+2. Open Google Chrome and navigate to `chrome://extensions`.
+3. Toggle **Developer mode** on in the top-right corner.
+4. Click **Load unpacked** and select the `dist/` directory (`/Users/x-caiver/github/twitch-drop-tracker/dist`).
+5. Click the puzzle-piece Extensions icon in Chrome's toolbar and **pin** **Twitch Drop Tracker** so its icon stays visible.
+6. After making code edits, rebuild (`npm run build` or leave `npm run watch` running), click the **Reload** icon on the extension card in `chrome://extensions`, and refresh any open Twitch tab so the updated content script attaches.
 
 ## Status
 
-This project is in early development. See [docs/DESIGN.md](docs/DESIGN.md) for the approved architecture, data contracts, and phased implementation plan.
-
+This project is in active development. See [docs/DESIGN.md](docs/DESIGN.md) for the approved architecture, data contracts, and phased implementation plan.
