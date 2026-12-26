@@ -29,6 +29,8 @@ export interface RowControlHandlers {
 
 interface ControlRefs {
   controlsEl: HTMLElement;
+  gameLabelEl: HTMLElement;
+  gameNameEl: HTMLElement;
   pillsEl: HTMLElement;
   followBtn: HTMLButtonElement;
   ignoreBtn: HTMLButtonElement;
@@ -891,6 +893,17 @@ function createControlsElement(row: ParsedCampaignRow): ControlRefs {
   controlsEl.setAttribute("role", "group");
   controlsEl.setAttribute("aria-label", `Drop Tracker controls for ${row.gameName}`);
 
+  const gameLabelEl = document.createElement("span");
+  gameLabelEl.className = "tdt-row-game-label";
+  const arrowEl = document.createElement("span");
+  arrowEl.className = "tdt-row-game-arrow";
+  arrowEl.setAttribute("aria-hidden", "true");
+  arrowEl.textContent = "▲";
+  const gameNameEl = document.createElement("span");
+  gameNameEl.className = "tdt-row-game-name";
+  gameLabelEl.appendChild(arrowEl);
+  gameLabelEl.appendChild(gameNameEl);
+
   const pillsEl = document.createElement("div");
   pillsEl.className = "tdt-pills";
 
@@ -907,6 +920,7 @@ function createControlsElement(row: ParsedCampaignRow): ControlRefs {
 
   actionsEl.appendChild(followBtn);
   actionsEl.appendChild(ignoreBtn);
+  controlsEl.appendChild(gameLabelEl);
   controlsEl.appendChild(pillsEl);
   controlsEl.appendChild(actionsEl);
 
@@ -941,7 +955,7 @@ function createControlsElement(row: ParsedCampaignRow): ControlRefs {
     }
   });
 
-  return { controlsEl, pillsEl, followBtn, ignoreBtn };
+  return { controlsEl, gameLabelEl, gameNameEl, pillsEl, followBtn, ignoreBtn };
 }
 
 function getOrHydrateRefs(
@@ -955,12 +969,16 @@ function getOrHydrateRefs(
       return cached;
     }
 
+    const gameLabelEl = existingEl.querySelector<HTMLElement>(".tdt-row-game-label");
+    const gameNameEl = existingEl.querySelector<HTMLElement>(".tdt-row-game-name");
     const pillsEl = existingEl.querySelector<HTMLElement>(".tdt-pills");
     const followBtn = existingEl.querySelector<HTMLButtonElement>(".tdt-btn-follow");
     const ignoreBtn = existingEl.querySelector<HTMLButtonElement>(".tdt-btn-ignore");
-    if (pillsEl && followBtn && ignoreBtn) {
+    if (gameLabelEl && gameNameEl && pillsEl && followBtn && ignoreBtn) {
       const refs: ControlRefs = {
         controlsEl: existingEl,
+        gameLabelEl,
+        gameNameEl,
         pillsEl,
         followBtn,
         ignoreBtn
@@ -1000,6 +1018,16 @@ export function mountRowControls(
   refs.controlsEl.setAttribute(
     "aria-label",
     `Drop Tracker controls for ${state.gameName}`
+  );
+  refs.gameNameEl.textContent = state.gameName;
+  refs.gameLabelEl.title = state.gameName;
+  refs.controlsEl.classList.toggle(
+    "tdt-controls-followed",
+    state.preference === "followed"
+  );
+  refs.controlsEl.classList.toggle(
+    "tdt-controls-ignored",
+    state.preference === "ignored"
   );
 
   // Update pills in place without innerHTML.

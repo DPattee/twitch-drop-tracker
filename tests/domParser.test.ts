@@ -262,6 +262,20 @@ describe("mountRowControls", () => {
     );
     expect(pillsText).toEqual(["Hidden", "Ends in 5h", "1/3 drops"]);
 
+    const gameLabelEl = controlsEl.querySelector<HTMLElement>(".tdt-row-game-label");
+    expect(gameLabelEl).not.toBeNull();
+    expect(gameLabelEl?.classList.contains("tdt-pill")).toBe(false);
+    expect(gameLabelEl?.title).toBe("Rust");
+    expect(gameLabelEl?.querySelector(".tdt-row-game-arrow")?.textContent).toBe("▲");
+    expect(gameLabelEl?.querySelector(".tdt-row-game-name")?.textContent).toBe("Rust");
+    expect(controlsEl.classList.contains("tdt-controls-ignored")).toBe(true);
+    expect(controlsEl.classList.contains("tdt-controls-followed")).toBe(false);
+
+    // Re-scanning after mounting must not pick up .tdt-row-game-label as a row.
+    const rediscovered = findCampaignRowElements(document);
+    expect(rediscovered).toHaveLength(1);
+    expect(rediscovered[0].gameName).toBe("Rust");
+
     const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true });
     followBtn.dispatchEvent(clickEvent);
     expect(clickEvent.defaultPrevented).toBe(true);
@@ -298,6 +312,8 @@ describe("mountRowControls", () => {
     expect(followBtn.getAttribute("aria-pressed")).toBe("true");
     expect(ignoreBtn.textContent).toBe("Ignore");
     expect(ignoreBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(controlsEl.classList.contains("tdt-controls-followed")).toBe(true);
+    expect(controlsEl.classList.contains("tdt-controls-ignored")).toBe(false);
     expect(
       Array.from(controlsEl.querySelectorAll(".tdt-pill")).map(
         (el) => el.textContent
@@ -337,6 +353,12 @@ describe("mountRowControls", () => {
     );
 
     expect(controlsEl.querySelector("img")).toBeNull();
+    expect(controlsEl.querySelector(".tdt-row-game-name")?.textContent).toBe(
+      maliciousName
+    );
+    expect(controlsEl.querySelector(".tdt-row-game-label")?.getAttribute("title")).toBe(
+      maliciousName
+    );
     expect(controlsEl.getAttribute("aria-label")).toContain(maliciousName);
     expect(
       controlsEl.querySelector(".tdt-btn-follow")?.getAttribute("aria-label")
