@@ -19,14 +19,6 @@ function isWatchDropCollected(drop: WatchDropStatus): boolean {
   );
 }
 
-function getMsRemaining(endAt: string, nowMs: number): number {
-  const parsedEnd = Date.parse(endAt);
-  if (!Number.isFinite(parsedEnd)) {
-    return 0;
-  }
-  return parsedEnd - nowMs;
-}
-
 export function evaluateCampaign(
   campaign: CampaignSnapshot,
   prefs: Record<string, GamePreference>,
@@ -50,8 +42,11 @@ export function evaluateCampaign(
   const allCollected =
     totalWatchDrops > 0 && collectedWatchDrops >= totalWatchDrops;
 
-  const msRemaining = getMsRemaining(campaign.endAt, nowMs);
-  const isActive = campaign.status === "ACTIVE";
+  const parsedEnd = Date.parse(campaign.endAt);
+  const hasValidEndAt = Number.isFinite(parsedEnd);
+  const msRemaining = hasValidEndAt ? parsedEnd - nowMs : 0;
+  const isActive =
+    campaign.status === "ACTIVE" && (!hasValidEndAt || msRemaining > 0);
   const isEndingSoon =
     isActive && hasUncollected && msRemaining > 0 && msRemaining <= ENDING_SOON_MS;
 
@@ -63,6 +58,7 @@ export function evaluateCampaign(
   return {
     campaign,
     preference,
+    isActive,
     totalWatchDrops,
     collectedWatchDrops,
     hasUncollected,
@@ -103,7 +99,7 @@ export function getActiveFollowedCampaigns(
   return evaluated
     .filter(
       (item) =>
-        item.preference === "followed" && item.campaign.status === "ACTIVE"
+        item.preference === "followed" && item.isActive
     )
     .slice()
     .sort((a, b) => {
@@ -137,7 +133,7 @@ export function getBadgeSummary(
   for (const item of evaluated) {
     if (
       item.preference === "followed" &&
-      item.campaign.status === "ACTIVE" &&
+      item.isActive &&
       item.hasUncollected
     ) {
       count += 1;

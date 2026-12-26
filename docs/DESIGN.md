@@ -42,9 +42,9 @@
 | `REQ-02` | For each game row, have a `follow / ignore` control | Every campaign row renders two compact, mutually exclusive game-level toggle buttons (`Follow`/`Following` and `Ignore`/`Ignored` or `Un-ignore`). Clicking either stops propagation/default so Twitch's accordion never toggles, updates sharded `chrome.storage.sync`, and re-reconciles immediately. |
 | `REQ-03` | Plugin menu has a “temporarily show hidden” button that only lasts until the page is refreshed | Popup displays `Temporarily show hidden (N)` when on `/drops/campaigns` with `hiddenCount > 0`. Toggling sends `SET_TEMP_SHOW_HIDDEN` to the active tab. Revealed rows get `.tdt-temp-revealed` (dashed border + `Hidden` pill + `Un-ignore`). State lives strictly in memory (`tempShowHidden`) inside the content script — never persisted — and resets to `false` on reload or leaving `/drops/campaigns`. |
 | `REQ-04` | Plugin menu has a Settings page listing all followed and ignored games with `un-follow` / `un-ignore` buttons | Dedicated `options.html` tab opened from the popup **Settings** button. Instant auto-save, shared search filter, manual “Add game” input, separate **Followed Games** and **Ignored Games** lists with `Un-follow` / `Un-ignore` (+ secondary Move action), inline **Undo** toast on removal, JSON import/export, and live sync via `chrome.storage.onChanged`. |
-| `REQ-05` | `followed` items with an open campaign appear in the plugin menu list | Popup renders active (`status === "ACTIVE"`) campaigns for `followed` games, sorted: ending `<48h` & uncollected → other uncollected → all collected / neutral at bottom. Clicking a card focuses/opens `/drops/campaigns` scrolled to that game; secondary **Watch** icon opens Drops-enabled streams (`https://www.twitch.tv/directory/category/<slug>?filter=drops`, search fallback if slug absent). |
+| `REQ-05` | `followed` items with an open campaign appear in the plugin menu list | Popup renders active (`status === "ACTIVE"` and `msRemaining > 0` when `endAt` is valid/parseable) campaigns for `followed` games, sorted: ending `<48h` & uncollected → other uncollected → all collected / neutral at bottom. Clicking a card focuses/opens `/drops/campaigns` scrolled to that game; secondary **Watch** icon opens Drops-enabled streams (`https://www.twitch.tv/directory/category/<slug>?filter=drops`, search fallback if slug absent). |
 | `REQ-06` | A `refresh` button in the plugin menu scans the Campaigns page for `followed` entries without loading the Campaigns page in a browser tab | Clicking **Refresh** sends `REFRESH_CAMPAIGNS` to the service worker, which queries `https://gql.twitch.tv/gql` using Twitch's `auth-token` cookie (no tab opened), caches snapshot in `chrome.storage.local`, updates the toolbar badge, and notifies open `/drops/campaigns` tabs. Periodic `chrome.alarms` scan (default 30 min) uses the same code path. |
-| `REQ-07` | If a `followed` game has an active campaign with an item not yet collected, its name should glow | Apply `.tdt-glow-followed` (purple text-glow) to the game name in **both** the popup list and `/drops/campaigns`. Suppressed if `allCollected === true`. |
+| `REQ-07` | If a `followed` game has an active campaign with an item not yet collected, its name should glow | Apply `.tdt-glow-followed` (purple text-glow) to the game name in **both** the popup list and `/drops/campaigns` when active (`status === "ACTIVE"` and `msRemaining > 0` when `endAt` is valid/parseable) and uncollected. Suppressed if `allCollected === true`. |
 | `REQ-08` | Game campaigns where all items are collected should be dimmed | Apply `.tdt-dimmed` (~45% opacity, hover raises readability) and a `Collected` pill in **both** the popup list and `/drops/campaigns`. Suppresses both glows. |
 | `REQ-09` | Game campaigns with uncollected items ending in the next 48 hours should glow | Apply `.tdt-glow-expiring` (warm amber/orange border & box-shadow glow) and an amber `Ends in Xh` pill in **both** the popup list and `/drops/campaigns` when `hasUncollected && 0 < msRemaining <= 48h`. Stacks cleanly with `REQ-07` when a followed game is also ending soon. |
 
@@ -138,6 +138,8 @@ export interface CampaignSnapshot {
 export interface EvaluatedCampaign {
   campaign: CampaignSnapshot;
   preference: GamePreferenceStatus | "neutral";
+  /** True when status === "ACTIVE" and (endAt is invalid/unparseable or msRemaining > 0). */
+  isActive: boolean;
   totalWatchDrops: number;
   collectedWatchDrops: number;
   hasUncollected: boolean;
@@ -145,9 +147,9 @@ export interface EvaluatedCampaign {
   msRemaining: number;
   /** hasUncollected && msRemaining > 0 && msRemaining <= 48h. */
   isEndingSoon: boolean;
-  /** preference === "followed" && hasUncollected. */
+  /** isActive && !shouldDim && preference === "followed" && hasUncollected. */
   shouldGlowFollowed: boolean;
-  /** isEndingSoon. */
+  /** !shouldDim && isEndingSoon. */
   shouldGlowExpiring: boolean;
   /** allCollected && totalWatchDrops > 0. */
   shouldDim: boolean;
