@@ -328,4 +328,59 @@ describe("getActiveFollowedCampaigns and getBadgeSummary", () => {
       hasExpiring: false
     });
   });
+
+  it("excludes expired ACTIVE campaigns (msRemaining === 0 and negative msRemaining) from active lists, glows, and badge", () => {
+    const boundaryCases = [
+      { label: "exact expiry (msRemaining === 0)", id: "zero-ms", endAt: new Date(NOW).toISOString(), expectedMs: 0 },
+      { label: "past expiry (negative msRemaining)", id: "neg-ms", endAt: new Date(NOW - 60_000).toISOString(), expectedMs: -60_000 }
+    ];
+
+    for (const tc of boundaryCases) {
+      const target = campaign({
+        id: tc.id,
+        endAt: tc.endAt,
+        status: "ACTIVE",
+        watchDrops: [drop({ isClaimed: false })]
+      });
+
+      const evaluated = evaluateCampaign(target, prefs, NOW);
+      expect(evaluated.msRemaining, tc.label).toBe(tc.expectedMs);
+      expect(evaluated.isActive, tc.label).toBe(false);
+      expect(evaluated.shouldGlowFollowed, tc.label).toBe(false);
+      expect(evaluated.isEndingSoon, tc.label).toBe(false);
+      expect(evaluated.shouldGlowExpiring, tc.label).toBe(false);
+
+      expect(getActiveFollowedCampaigns([evaluated]), tc.label).toEqual([]);
+      expect(getBadgeSummary([evaluated]), tc.label).toEqual({
+        count: 0,
+        hasExpiring: false
+      });
+    }
+  });
+
+  it.each(["", "not-a-date"])(
+    "treats ACTIVE campaigns with invalid/unparseable endAt (%j) as active without ending-soon glow",
+    (invalidEndAt) => {
+      const target = campaign({
+        id: `invalid-${invalidEndAt || "empty"}`,
+        endAt: invalidEndAt,
+        status: "ACTIVE",
+        watchDrops: [drop({ isClaimed: false })]
+      });
+
+      const evaluated = evaluateCampaign(target, prefs, NOW);
+      expect(evaluated.msRemaining).toBe(0);
+      expect(evaluated.isActive).toBe(true);
+      expect(evaluated.shouldGlowFollowed).toBe(true);
+      expect(evaluated.isEndingSoon).toBe(false);
+      expect(evaluated.shouldGlowExpiring).toBe(false);
+
+      const activeFollowed = getActiveFollowedCampaigns([evaluated]);
+      expect(activeFollowed.map((item) => item.campaign.id)).toEqual([target.id]);
+      expect(getBadgeSummary([evaluated])).toEqual({
+        count: 1,
+        hasExpiring: false
+      });
+    }
+  );
 });

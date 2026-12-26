@@ -50,6 +50,8 @@ export interface CampaignSnapshot {
 export interface EvaluatedCampaign {
   campaign: CampaignSnapshot;
   preference: GamePreferenceStatus | "neutral";
+  /** True when status === "ACTIVE" and (endAt is invalid/unparseable or msRemaining > 0). */
+  isActive: boolean;
   totalWatchDrops: number;
   collectedWatchDrops: number;
   hasUncollected: boolean;
@@ -57,9 +59,9 @@ export interface EvaluatedCampaign {
   msRemaining: number;
   /** hasUncollected && msRemaining > 0 && msRemaining <= 48h. */
   isEndingSoon: boolean;
-  /** preference === "followed" && hasUncollected. */
+  /** isActive && !shouldDim && preference === "followed" && hasUncollected. */
   shouldGlowFollowed: boolean;
-  /** isEndingSoon. */
+  /** !shouldDim && isEndingSoon. */
   shouldGlowExpiring: boolean;
   /** allCollected && totalWatchDrops > 0. */
   shouldDim: boolean;
