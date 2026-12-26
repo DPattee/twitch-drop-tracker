@@ -221,7 +221,7 @@ async function notifyOpenCampaignsTabs(fetchedAt: number): Promise<void> {
   );
 }
 
-async function focusOrOpenCampaigns(
+export async function focusOrOpenCampaigns(
   gameKey?: string,
   campaignId?: string
 ): Promise<void> {
@@ -245,9 +245,13 @@ async function focusOrOpenCampaigns(
     return;
   }
 
-  const targetUrl = gameKey
-    ? `${DROPS_CAMPAIGNS_URL}#tdt-game=${encodeURIComponent(gameKey)}`
-    : DROPS_CAMPAIGNS_URL;
+  let targetUrl = DROPS_CAMPAIGNS_URL;
+  if (gameKey) {
+    targetUrl += `#tdt-game=${encodeURIComponent(gameKey)}`;
+    if (campaignId) {
+      targetUrl += `&tdt-campaign=${encodeURIComponent(campaignId)}`;
+    }
+  }
   await chrome.tabs.create({ url: targetUrl });
 }
 

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { RuntimeRequest } from "../src/shared/messages";
 import {
   CAMPAIGN_CACHE_KEY,
   GAMES_META_KEY,
@@ -461,8 +462,8 @@ describe("content script SPA route detection & MutationObserver lifecycle", () =
     }
     cleanupFns = [];
     delete (window as { navigation?: unknown }).navigation;
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -930,8 +931,8 @@ describe("content script visual rules & degraded-mode fallback (REQ-07/08/09)", 
     }
     cleanupFns = [];
     delete (window as { navigation?: unknown }).navigation;
-    vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -1312,5 +1313,491 @@ describe("content script visual rules & degraded-mode fallback (REQ-07/08/09)", 
 
       content.cleanupContentScript();
     }
+  });
+});
+
+type DeepLinkMessageListener = (
+  message: RuntimeRequest,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: unknown) => void
+) => boolean | void;
+
+interface MockContentChrome {
+  syncStore: Map<string, unknown>;
+  localStore: Map<string, unknown>;
+  invokeMessage: (message: RuntimeRequest) => Promise<unknown>;
+}
+
+const deepLinkActiveObservers: MutationObserver[] = [];
+const DeepLinkOriginalMutationObserver = globalThis.MutationObserver;
+
+function installDeepLinkMutationObserverTracker(): void {
+  class TrackedMutationObserver extends DeepLinkOriginalMutationObserver {
+    constructor(callback: MutationCallback) {
+      super(callback);
+      deepLinkActiveObservers.push(this);
+    }
+  }
+  vi.stubGlobal("MutationObserver", TrackedMutationObserver);
+}
+
+function installDeepLinkChromeMock(seed?: {
+  prefs?: GamePreference[];
+  cache?: CampaignCache;
+}): MockContentChrome {
+  const syncStore = new Map<string, unknown>();
+  const localStore = new Map<string, unknown>();
+  const messageListeners: DeepLinkMessageListener[] = [];
+
+  syncStore.set(SETTINGS_KEY, {
+    enableFiltering: true,
+    enableNotifications: false,
+    scanIntervalMinutes: 30
+  });
+
+  if (seed?.prefs && seed.prefs.length > 0) {
+    syncStore.set(GAMES_META_KEY, { shardCount: 1, version: 1 });
+    syncStore.set(`${GAMES_SHARD_PREFIX}0`, seed.prefs);
+  } else {
+    syncStore.set(GAMES_META_KEY, { shardCount: 0, version: 1 });
+  }
+
+  if (seed?.cache) {
+    localStore.set(CAMPAIGN_CACHE_KEY, seed.cache);
+  }
+
+  const makeArea = (store: Map<string, unknown>) => ({
+    get: vi.fn(async (keys?: string | string[] | null) => {
+      const out: Record<string, unknown> = {};
+      if (typeof keys === "string") {
+        if (store.has(keys)) out[keys] = store.get(keys);
+      } else if (Array.isArray(keys)) {
+        for (const key of keys) {
+          if (store.has(key)) out[key] = store.get(key);
+        }
+      } else {
+        for (const [key, val] of store.entries()) {
+          out[key] = val;
+        }
+      }
+      return out;
+    }),
+    set: vi.fn(async (items: Record<string, unknown>) => {
+      for (const [key, val] of Object.entries(items)) {
+        store.set(key, val);
+      }
+    }),
+    remove: vi.fn(async (keys: string | string[]) => {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const key of list) {
+        store.delete(key);
+      }
+    })
+  });
+
+  vi.stubGlobal("chrome", {
+    runtime: {
+      onMessage: {
+        addListener: vi.fn((cb: DeepLinkMessageListener) => {
+          messageListeners.push(cb);
+        }),
+        removeListener: vi.fn((cb: DeepLinkMessageListener) => {
+          const idx = messageListeners.indexOf(cb);
+          if (idx !== -1) messageListeners.splice(idx, 1);
+        })
+      },
+      sendMessage: vi.fn(async () => ({ ok: true }))
+    },
+    storage: {
+      sync: makeArea(syncStore),
+      local: makeArea(localStore),
+      onChanged: {
+        addListener: vi.fn(),
+        removeListener: vi.fn()
+      }
+    }
+  });
+
+  const invokeMessage = (message: RuntimeRequest): Promise<unknown> =>
+    new Promise((resolve) => {
+      const listener = messageListeners[messageListeners.length - 1];
+      listener(message, {} as chrome.runtime.MessageSender, (response) => {
+        resolve(response);
+      });
+    });
+
+  return { syncStore, localStore, invokeMessage };
+}
+
+function renderDeepLinkCampaignRows(
+  rows: Array<{
+    testId: string;
+    gameName: string;
+    campaignName?: string;
+    dateText: string;
+  }>
+): void {
+  document.body.innerHTML = `
+    <main>
+      <section>
+        <h2>All Campaigns</h2>
+        ${rows
+          .map(
+            (row) => `
+          <div class="accordion-item" data-testid="${row.testId}">
+            <button aria-expanded="false">
+              <img src="box.jpg" alt="${row.gameName}" />
+              <div>
+                <h3>${row.gameName}</h3>
+                ${row.campaignName ? `<p>${row.campaignName}</p>` : ""}
+                <span>${row.dateText}</span>
+              </div>
+            </button>
+          </div>
+        `
+          )
+          .join("")}
+      </section>
+    </main>
+  `;
+}
+
+async function flushDeepLinkAsync(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function makeDeepLinkSnapshot(
+  overrides: Partial<CampaignSnapshot> & { id: string; gameName: string }
+): CampaignSnapshot {
+  const { id, gameName, ...rest } = overrides;
+  return {
+    id,
+    name: "Drops Event",
+    gameId: "game-1",
+    gameName,
+    gameKey: gameName.toLowerCase(),
+    status: "ACTIVE",
+    startAt: "2026-12-20T00:00:00.000Z",
+    endAt: "2026-12-28T23:59:00.000Z",
+    watchDrops: [],
+    ignoredSubDropCount: 0,
+    ...rest
+  };
+}
+
+describe("content deep-link lifecycle and multi-campaign disambiguation", () => {
+  let loadedDeepLinkModule: typeof import("../src/content/content") | null = null;
+
+  beforeEach(() => {
+    vi.resetModules();
+    document.body.innerHTML = "";
+    window.history.replaceState(null, "", "/drops/campaigns");
+    installDeepLinkMutationObserverTracker();
+  });
+
+  afterEach(() => {
+    loadedDeepLinkModule?.cleanupContentScript();
+    loadedDeepLinkModule = null;
+    for (const observer of deepLinkActiveObservers.splice(0, deepLinkActiveObservers.length)) {
+      observer.disconnect();
+    }
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("extractDeepLinkTarget parses tdt-game and optional tdt-campaign", async () => {
+    installDeepLinkChromeMock();
+    loadedDeepLinkModule = await import("../src/content/content");
+    const { extractDeepLinkTarget } = loadedDeepLinkModule;
+
+    expect(
+      extractDeepLinkTarget("#tdt-game=valorant&tdt-campaign=camp-42")
+    ).toEqual({
+      gameKey: "valorant",
+      campaignId: "camp-42"
+    });
+
+    expect(extractDeepLinkTarget("#tdt-game=League%20of%20Legends")).toEqual({
+      gameKey: "league of legends"
+    });
+
+    expect(extractDeepLinkTarget("#tdt-campaign=camp-only")).toBeNull();
+    expect(extractDeepLinkTarget("")).toBeNull();
+  });
+
+  it("clearDeepLinkHash removes #tdt- hash via history.replaceState after deep-link scroll", async () => {
+    const cache: CampaignCache = {
+      fetchedAt: Date.now(),
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [
+        makeDeepLinkSnapshot({
+          id: "camp-42",
+          gameName: "VALORANT",
+          gameKey: "valorant"
+        })
+      ]
+    };
+    installDeepLinkChromeMock({ cache });
+    window.history.replaceState(
+      null,
+      "",
+      "/drops/campaigns#tdt-game=valorant&tdt-campaign=camp-42"
+    );
+    renderDeepLinkCampaignRows([
+      {
+        testId: "row-val",
+        gameName: "VALORANT",
+        campaignName: "Drops Event",
+        dateText: "Dec 21 - Dec 28, 2026"
+      }
+    ]);
+
+    const rowEl = document.querySelector<HTMLElement>('[data-testid="row-val"]')!;
+    const scrollIntoView = vi.fn();
+    rowEl.scrollIntoView = scrollIntoView;
+
+    const replaceStateSpy = vi.spyOn(window.history, "replaceState");
+    loadedDeepLinkModule = await import("../src/content/content");
+    const { reconcilePage, clearDeepLinkHash } = loadedDeepLinkModule;
+    await flushDeepLinkAsync();
+    await reconcilePage();
+
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(rowEl.classList.contains("tdt-focus-pulse")).toBe(true);
+    expect(replaceStateSpy).toHaveBeenCalledWith(null, "", "/drops/campaigns");
+    expect(window.location.hash).toBe("");
+
+    // Unrelated hashes must be preserved.
+    window.history.replaceState(null, "", "/drops/campaigns#other-section");
+    clearDeepLinkHash();
+    expect(window.location.hash).toBe("#other-section");
+  });
+
+  it("queues SCROLL_TO_GAME into pendingDeepLink when rows are not rendered yet and scrolls after rows mount", async () => {
+    const cache: CampaignCache = {
+      fetchedAt: Date.now(),
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [
+        makeDeepLinkSnapshot({
+          id: "camp-99",
+          gameName: "Rust",
+          gameKey: "rust"
+        })
+      ]
+    };
+    const chromeMock = installDeepLinkChromeMock({ cache });
+    loadedDeepLinkModule = await import("../src/content/content");
+    const { reconcilePage } = loadedDeepLinkModule;
+    await flushDeepLinkAsync();
+    await reconcilePage();
+
+    const response = await chromeMock.invokeMessage({
+      type: "SCROLL_TO_GAME",
+      gameKey: "rust",
+      campaignId: "camp-99"
+    });
+    expect(response).toEqual({ ok: true, found: false, queued: true });
+
+    // Now simulate Twitch rendering the campaign row asynchronously.
+    renderDeepLinkCampaignRows([
+      {
+        testId: "row-rust",
+        gameName: "Rust",
+        campaignName: "Drops Event",
+        dateText: "Dec 21 - Dec 28, 2026"
+      }
+    ]);
+    const rowEl = document.querySelector<HTMLElement>('[data-testid="row-rust"]')!;
+    const scrollIntoView = vi.fn();
+    rowEl.scrollIntoView = scrollIntoView;
+
+    await reconcilePage();
+
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(rowEl.getAttribute("data-tdt-campaign-id")).toBe("camp-99");
+    expect(rowEl.classList.contains("tdt-focus-pulse")).toBe(true);
+  });
+
+  it("matchSnapshotForRow disambiguates multiple active campaigns without campaignName using fallbackEndAt proximity", async () => {
+    installDeepLinkChromeMock();
+    loadedDeepLinkModule = await import("../src/content/content");
+    const { matchSnapshotForRow } = loadedDeepLinkModule;
+
+    const rowEl = document.createElement("div");
+    const titleEl = document.createElement("h3");
+    const earlierEnd = makeDeepLinkSnapshot({
+      id: "camp-early",
+      name: "Weekend Drops",
+      gameName: "VALORANT",
+      gameKey: "valorant",
+      endAt: "2026-12-22T23:59:00.000Z"
+    });
+    const laterEnd = makeDeepLinkSnapshot({
+      id: "camp-late",
+      name: "Finals Drops",
+      gameName: "VALORANT",
+      gameKey: "valorant",
+      endAt: "2026-12-28T23:59:00.000Z"
+    });
+
+    const usedIds = new Set<string>();
+    const selectedLate = matchSnapshotForRow(
+      {
+        rowEl,
+        titleEl,
+        mountEl: rowEl,
+        gameName: "VALORANT",
+        gameKey: "valorant",
+        fallbackEndAt: "2026-12-28T23:59:59.000Z"
+      },
+      undefined,
+      [earlierEnd, laterEnd],
+      usedIds
+    );
+    expect(selectedLate?.id).toBe("camp-late");
+    expect(usedIds.has("camp-late")).toBe(true);
+
+    const selectedEarly = matchSnapshotForRow(
+      {
+        rowEl,
+        titleEl,
+        mountEl: rowEl,
+        gameName: "VALORANT",
+        gameKey: "valorant",
+        fallbackEndAt: "2026-12-22T23:59:59.000Z"
+      },
+      undefined,
+      [earlierEnd, laterEnd],
+      usedIds
+    );
+    expect(selectedEarly?.id).toBe("camp-early");
+  });
+
+  it("scrollToGame clears tempOnlyFollowed and reveals hidden ignored rows before scrolling", async () => {
+    const ignoredPref: GamePreference = {
+      key: "rust",
+      displayName: "Rust",
+      status: "ignored",
+      updatedAt: 1000
+    };
+    const chromeMock = installDeepLinkChromeMock({ prefs: [ignoredPref] });
+
+    renderDeepLinkCampaignRows([
+      {
+        testId: "row-rust",
+        gameName: "Rust",
+        campaignName: "Round 10",
+        dateText: "Dec 21 - Dec 28, 2026"
+      }
+    ]);
+    const rowEl = document.querySelector<HTMLElement>('[data-testid="row-rust"]')!;
+    const scrollIntoView = vi.fn();
+    rowEl.scrollIntoView = scrollIntoView;
+
+    loadedDeepLinkModule = await import("../src/content/content");
+    const { reconcilePage, scrollToGame } = loadedDeepLinkModule;
+    await flushDeepLinkAsync();
+    await reconcilePage();
+
+    expect(rowEl.classList.contains("tdt-hidden-row")).toBe(true);
+
+    // Enable tempOnlyFollowed too to verify scrollToGame clears it alongside tempShowHidden.
+    await chromeMock.invokeMessage({
+      type: "SET_TEMP_ONLY_FOLLOWED",
+      enabled: true
+    });
+
+    const found = await scrollToGame("rust");
+    expect(found).toBe(true);
+    expect(rowEl.classList.contains("tdt-hidden-row")).toBe(false);
+    expect(rowEl.classList.contains("tdt-temp-revealed")).toBe(true);
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+
+    const status = (await chromeMock.invokeMessage({
+      type: "GET_PAGE_STATUS"
+    })) as { tempShowHidden: boolean; tempOnlyFollowed: boolean };
+    expect(status.tempShowHidden).toBe(true);
+    expect(status.tempOnlyFollowed).toBe(false);
+  });
+
+  it("SCROLL_TO_GAME awaits in-flight reconcilePage so a neutral row hidden by tempOnlyFollowed is unhidden before scrollIntoView without flipping tempShowHidden", async () => {
+    const followedPref: GamePreference = {
+      key: "rust",
+      displayName: "Rust",
+      status: "followed",
+      updatedAt: 1000
+    };
+    const chromeMock = installDeepLinkChromeMock({ prefs: [followedPref] });
+
+    renderDeepLinkCampaignRows([
+      {
+        testId: "row-rust",
+        gameName: "Rust",
+        campaignName: "Round 10",
+        dateText: "Dec 21 - Dec 28, 2026"
+      },
+      {
+        testId: "row-valorant",
+        gameName: "VALORANT",
+        campaignName: "Masters",
+        dateText: "Dec 21 - Dec 28, 2026"
+      }
+    ]);
+
+    const valRow = document.querySelector<HTMLElement>(
+      '[data-testid="row-valorant"]'
+    )!;
+    let hiddenWhenScrolled: boolean | undefined;
+    valRow.scrollIntoView = vi.fn(() => {
+      hiddenWhenScrolled = valRow.classList.contains("tdt-hidden-row");
+    });
+
+    loadedDeepLinkModule = await import("../src/content/content");
+    const { reconcilePage } = loadedDeepLinkModule;
+    await flushDeepLinkAsync();
+    await reconcilePage();
+
+    await chromeMock.invokeMessage({
+      type: "SET_TEMP_ONLY_FOLLOWED",
+      enabled: true
+    });
+    expect(valRow.classList.contains("tdt-hidden-row")).toBe(true);
+
+    // Simulate an async storage read delay during an in-flight reconcilePage()
+    // (e.g., from CAMPAIGN_DATA_UPDATED or MutationObserver).
+    let releaseStorage!: () => void;
+    const syncGetMock = chrome.storage.sync.get as unknown as ReturnType<
+      typeof vi.fn<(keys?: string | string[] | null) => Promise<Record<string, unknown>>>
+    >;
+    const origGet = syncGetMock.getMockImplementation()!;
+    syncGetMock.mockImplementationOnce(
+      async (keys?: string | string[] | null) => {
+        await new Promise<void>((resolve) => {
+          releaseStorage = resolve;
+        });
+        return origGet(keys);
+      }
+    );
+
+    const inFlight = reconcilePage();
+    const scrollPromise = chromeMock.invokeMessage({
+      type: "SCROLL_TO_GAME",
+      gameKey: "valorant"
+    });
+    releaseStorage();
+    await inFlight;
+    const response = await scrollPromise;
+
+    expect(response).toEqual({ ok: true, found: true, queued: false });
+    expect(hiddenWhenScrolled).toBe(false);
+    expect(valRow.classList.contains("tdt-hidden-row")).toBe(false);
+
+    const status = (await chromeMock.invokeMessage({
+      type: "GET_PAGE_STATUS"
+    })) as { tempShowHidden: boolean; tempOnlyFollowed: boolean };
+    expect(status.tempOnlyFollowed).toBe(false);
+    expect(status.tempShowHidden).toBe(false);
   });
 });
