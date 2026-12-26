@@ -8,6 +8,7 @@ import {
   packShards,
   setGamePreference
 } from "../src/shared/storage";
+import type { RuntimeRequest } from "../src/shared/messages";
 import type { CampaignCache, GamePreference } from "../src/shared/types";
 
 type StorageChangeListener = (
@@ -691,5 +692,194 @@ describe("background service worker", () => {
     expect(storedCache.campaigns).toEqual([]);
     expect(mockSetBadgeText.mock.calls.at(-1)?.[0]).toEqual({ text: "" });
     expect(chrome.notifications.create).not.toHaveBeenCalled();
+  });
+});
+
+type MessageListener = (
+  message: RuntimeRequest,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: unknown) => void
+) => boolean | void;
+
+interface MockChromeHarness {
+  tabsCreate: ReturnType<typeof vi.fn>;
+  tabsQuery: ReturnType<typeof vi.fn>;
+  tabsUpdate: ReturnType<typeof vi.fn>;
+  tabsSendMessage: ReturnType<typeof vi.fn>;
+  windowsUpdate: ReturnType<typeof vi.fn>;
+  invokeMessage: (message: RuntimeRequest) => Promise<unknown>;
+}
+
+function installChromeMock(
+  existingTabs: Array<Partial<chrome.tabs.Tab>> = []
+): MockChromeHarness {
+  const localStore = new Map<string, unknown>();
+  const syncStore = new Map<string, unknown>();
+  const messageListeners: MessageListener[] = [];
+
+  const tabsCreate = vi.fn(async (props: chrome.tabs.CreateProperties) => ({
+    id: 99,
+    url: props.url
+  }));
+  const tabsQuery = vi.fn(async () => existingTabs);
+  const tabsUpdate = vi.fn(async () => ({}));
+  const tabsSendMessage = vi.fn(async () => ({ ok: true }));
+  const windowsUpdate = vi.fn(async () => ({}));
+
+  const makeArea = (store: Map<string, unknown>) => ({
+    get: vi.fn(async (keys?: string | string[] | null) => {
+      const out: Record<string, unknown> = {};
+      if (typeof keys === "string") {
+        if (store.has(keys)) out[keys] = store.get(keys);
+      } else if (Array.isArray(keys)) {
+        for (const key of keys) {
+          if (store.has(key)) out[key] = store.get(key);
+        }
+      } else {
+        for (const [key, val] of store.entries()) {
+          out[key] = val;
+        }
+      }
+      return out;
+    }),
+    set: vi.fn(async (items: Record<string, unknown>) => {
+      for (const [key, val] of Object.entries(items)) {
+        store.set(key, val);
+      }
+    }),
+    remove: vi.fn(async (keys: string | string[]) => {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const key of list) {
+        store.delete(key);
+      }
+    })
+  });
+
+  vi.stubGlobal("chrome", {
+    runtime: {
+      onInstalled: { addListener: vi.fn() },
+      onStartup: { addListener: vi.fn() },
+      onMessage: {
+        addListener: vi.fn((cb: MessageListener) => {
+          messageListeners.push(cb);
+        })
+      },
+      openOptionsPage: vi.fn()
+    },
+    alarms: {
+      onAlarm: { addListener: vi.fn() },
+      get: vi.fn(async () => undefined),
+      create: vi.fn(async () => {}),
+      clear: vi.fn(async () => true)
+    },
+    notifications: {
+      onClicked: { addListener: vi.fn() },
+      create: vi.fn(async () => "notif-id"),
+      clear: vi.fn(async () => true)
+    },
+    action: {
+      setBadgeText: vi.fn(async () => {}),
+      setBadgeBackgroundColor: vi.fn(async () => {})
+    },
+    cookies: {
+      get: vi.fn(async () => null),
+      onChanged: { addListener: vi.fn() }
+    },
+    tabs: {
+      query: tabsQuery,
+      create: tabsCreate,
+      update: tabsUpdate,
+      sendMessage: tabsSendMessage
+    },
+    windows: {
+      update: windowsUpdate
+    },
+    storage: {
+      local: makeArea(localStore),
+      sync: makeArea(syncStore),
+      onChanged: { addListener: vi.fn(), removeListener: vi.fn() }
+    }
+  });
+
+  const invokeMessage = (message: RuntimeRequest): Promise<unknown> =>
+    new Promise((resolve) => {
+      const listener = messageListeners[messageListeners.length - 1];
+      const keepAlive = listener(
+        message,
+        {} as chrome.runtime.MessageSender,
+        (response) => resolve(response)
+      );
+      if (keepAlive === false) {
+        // Synchronous listener already called sendResponse.
+      }
+    });
+
+  return {
+    tabsCreate,
+    tabsQuery,
+    tabsUpdate,
+    tabsSendMessage,
+    windowsUpdate,
+    invokeMessage
+  };
+}
+
+describe("background deep-link handling", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("FOCUS_OR_OPEN_CAMPAIGNS preserves campaignId in hash when opening a new tab", async () => {
+    const harness = installChromeMock([]);
+    await import("../src/background/background");
+
+    const response = await harness.invokeMessage({
+      type: "FOCUS_OR_OPEN_CAMPAIGNS",
+      gameKey: "valorant",
+      campaignId: "camp-123"
+    });
+
+    expect(response).toEqual({ ok: true });
+    expect(harness.tabsCreate).toHaveBeenCalledWith({
+      url: "https://www.twitch.tv/drops/campaigns#tdt-game=valorant&tdt-campaign=camp-123"
+    });
+  });
+
+  it("FOCUS_OR_OPEN_CAMPAIGNS omits tdt-campaign when campaignId is absent", async () => {
+    const harness = installChromeMock([]);
+    await import("../src/background/background");
+
+    await harness.invokeMessage({
+      type: "FOCUS_OR_OPEN_CAMPAIGNS",
+      gameKey: "valorant"
+    });
+
+    expect(harness.tabsCreate).toHaveBeenCalledWith({
+      url: "https://www.twitch.tv/drops/campaigns#tdt-game=valorant"
+    });
+  });
+
+  it("FOCUS_OR_OPEN_CAMPAIGNS focuses existing tab and sends SCROLL_TO_GAME with campaignId", async () => {
+    const harness = installChromeMock([{ id: 42, windowId: 7 }]);
+    await import("../src/background/background");
+
+    await harness.invokeMessage({
+      type: "FOCUS_OR_OPEN_CAMPAIGNS",
+      gameKey: "valorant",
+      campaignId: "camp-123"
+    });
+
+    expect(harness.windowsUpdate).toHaveBeenCalledWith(7, { focused: true });
+    expect(harness.tabsUpdate).toHaveBeenCalledWith(42, { active: true });
+    expect(harness.tabsSendMessage).toHaveBeenCalledWith(42, {
+      type: "SCROLL_TO_GAME",
+      gameKey: "valorant",
+      campaignId: "camp-123"
+    });
+    expect(harness.tabsCreate).not.toHaveBeenCalled();
   });
 });

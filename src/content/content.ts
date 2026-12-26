@@ -31,6 +31,8 @@ const INITIAL_REFRESH_STALE_MS = 5 * 60 * 1000;
 const FOCUS_PULSE_MS = 1800;
 const TOAST_AUTO_HIDE_MS = 6000;
 const ROUTE_POLL_INTERVAL_MS = 1000;
+const DEEP_LINK_TTL_MS = 15_000;
+const END_AT_PROXIMITY_MAX_MS = 24 * 60 * 60 * 1000;
 
 interface NavigationLike extends EventTarget {
   addEventListener(
@@ -41,8 +43,14 @@ interface NavigationLike extends EventTarget {
   removeEventListener(
     type: "navigate" | "navigatesuccess" | string,
     listener: EventListenerOrEventListenerObject | null,
-    options?: boolean | EventListenerOptions
+    options?: boolean | AddEventListenerOptions
   ): void;
+}
+
+export interface DeepLinkTarget {
+  gameKey: string;
+  campaignId?: string;
+  expiresAt: number;
 }
 
 let tempShowHidden = false;
@@ -54,9 +62,9 @@ let nonFollowedCount = 0;
 let hasTriggeredInitialRefresh = false;
 let lastUrl = window.location.href;
 let wasOnDropsCampaignsPage = false;
-let pendingDeepLinkKey: string | null = null;
+let pendingDeepLink: DeepLinkTarget | null = null;
 let reconcileTimer: number | null = null;
-let isReconciling = false;
+let inFlightReconcile: Promise<void> | null = null;
 let rerunRequested = false;
 let activePulseTimer: number | null = null;
 let activePulseEl: HTMLElement | null = null;
@@ -90,18 +98,40 @@ function buildPageStatus(): PageStatusResponse {
   };
 }
 
-export function extractDeepLinkGameKey(hash: string): string | null {
+export function extractDeepLinkTarget(
+  hash: string
+): { gameKey: string; campaignId?: string } | null {
   if (!hash) {
     return null;
   }
-  const match = hash.match(/(?:^#|&)tdt-game=([^&]+)/);
-  if (!match) {
+  const gameMatch = hash.match(/(?:^#|&)tdt-game=([^&]+)/);
+  if (!gameMatch) {
     return null;
   }
   try {
-    const decoded = decodeURIComponent(match[1]);
-    const key = normalizeGameKey(decoded);
-    return key || null;
+    const decodedGame = decodeURIComponent(gameMatch[1]);
+    const gameKey = normalizeGameKey(decodedGame);
+    if (!gameKey) {
+      return null;
+    }
+
+    let campaignId: string | undefined;
+    const campaignMatch = hash.match(/(?:^#|&)tdt-campaign=([^&]+)/);
+    if (campaignMatch) {
+      try {
+        const decodedCampaign = decodeURIComponent(campaignMatch[1]).trim();
+        if (decodedCampaign) {
+          campaignId = decodedCampaign;
+        }
+      } catch {
+        // Ignore malformed campaignId param while preserving valid gameKey.
+      }
+    }
+
+    return {
+      gameKey,
+      ...(campaignId ? { campaignId } : {})
+    };
   } catch {
     return null;
   }
@@ -150,6 +180,34 @@ function showStorageErrorToast(message: string): void {
   }, TOAST_AUTO_HIDE_MS);
 }
 
+export function clearDeepLinkHash(): void {
+  const hash = window.location.hash;
+  if (!hash || (!hash.includes("tdt-game=") && !hash.includes("tdt-campaign="))) {
+    return;
+  }
+  try {
+    window.history.replaceState(
+      null,
+      "",
+      window.location.pathname + window.location.search
+    );
+    lastUrl = window.location.href;
+  } catch {
+    // Ignore history API restrictions if any.
+  }
+}
+
+function queuePendingDeepLink(target: {
+  gameKey: string;
+  campaignId?: string;
+}): void {
+  pendingDeepLink = {
+    gameKey: target.gameKey,
+    ...(target.campaignId ? { campaignId: target.campaignId } : {}),
+    expiresAt: Date.now() + DEEP_LINK_TTL_MS
+  };
+}
+
 function resetPageState(): void {
   tempShowHidden = false;
   tempOnlyFollowed = false;
@@ -158,7 +216,7 @@ function resetPageState(): void {
   followedCount = 0;
   nonFollowedCount = 0;
   hasTriggeredInitialRefresh = false;
-  pendingDeepLinkKey = null;
+  pendingDeepLink = null;
   dismissErrorToast();
 }
 
@@ -196,6 +254,36 @@ export function matchSnapshotForRow(
           key.includes(targetCampaignKey) || targetCampaignKey.includes(key)
         );
       });
+    }
+  }
+
+  if (!selected && candidates.length > 1 && row.fallbackEndAt) {
+    const rowEndMs = Date.parse(row.fallbackEndAt);
+    if (Number.isFinite(rowEndMs)) {
+      let bestCandidate: CampaignSnapshot | undefined;
+      let bestDelta = Number.POSITIVE_INFINITY;
+
+      for (const candidate of candidates) {
+        const candidateEndMs = Date.parse(candidate.endAt);
+        if (!Number.isFinite(candidateEndMs)) {
+          continue;
+        }
+        const delta = Math.abs(candidateEndMs - rowEndMs);
+        if (delta > END_AT_PROXIMITY_MAX_MS) {
+          continue;
+        }
+        if (
+          delta < bestDelta ||
+          (delta === bestDelta &&
+            candidate.status === "ACTIVE" &&
+            bestCandidate?.status !== "ACTIVE")
+        ) {
+          bestDelta = delta;
+          bestCandidate = candidate;
+        }
+      }
+
+      selected = bestCandidate;
     }
   }
 
@@ -270,13 +358,20 @@ function triggerPulse(rowEl: HTMLElement): void {
   }, FOCUS_PULSE_MS);
 }
 
+function escapeCssAttrValue(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value);
+  }
+  return value.replace(/["\\]/g, "\\$&");
+}
+
 function findRowElementForScroll(
   gameKey: string,
   campaignId?: string
 ): HTMLElement | null {
   if (campaignId) {
     const byId = document.querySelector<HTMLElement>(
-      `[data-tdt-campaign-id="${CSS.escape(campaignId)}"]`
+      `[data-tdt-campaign-id="${escapeCssAttrValue(campaignId)}"]`
     );
     if (byId) {
       return byId;
@@ -289,7 +384,7 @@ function findRowElementForScroll(
   }
 
   const byKey = document.querySelector<HTMLElement>(
-    `[data-tdt-game-key="${CSS.escape(normalized)}"]`
+    `[data-tdt-game-key="${escapeCssAttrValue(normalized)}"]`
   );
   if (byKey) {
     return byKey;
@@ -348,8 +443,9 @@ export async function scrollToGame(
     return false;
   }
 
-  rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
+  rowEl.scrollIntoView?.({ behavior: "smooth", block: "center" });
   triggerPulse(rowEl);
+  clearDeepLinkHash();
   return true;
 }
 
@@ -426,16 +522,8 @@ export function evaluateRowDisplayState(
   };
 }
 
-export async function reconcilePage(): Promise<void> {
-  if (isCleanedUp) {
-    return;
-  }
-  if (isReconciling) {
-    rerunRequested = true;
-    return;
-  }
-
-  isReconciling = true;
+async function runReconcileLoop(): Promise<DeepLinkTarget | null> {
+  let deepLinkToScroll: DeepLinkTarget | null = null;
   try {
     do {
       rerunRequested = false;
@@ -449,7 +537,10 @@ export async function reconcilePage(): Promise<void> {
 
       if (!wasOnDropsCampaignsPage) {
         wasOnDropsCampaignsPage = true;
-        pendingDeepLinkKey = extractDeepLinkGameKey(window.location.hash);
+        const target = extractDeepLinkTarget(window.location.hash);
+        if (target) {
+          queuePendingDeepLink(target);
+        }
       }
 
       const [settings, prefs, cache] = await Promise.all([
@@ -599,17 +690,45 @@ export async function reconcilePage(): Promise<void> {
       followedCount = nextFollowedCount;
       nonFollowedCount = nextNonFollowedCount;
 
-      if (pendingDeepLinkKey && rows.length > 0) {
-        const keyToScroll = pendingDeepLinkKey;
-        const found = findRowElementForScroll(keyToScroll);
-        if (found) {
-          pendingDeepLinkKey = null;
-          void scrollToGame(keyToScroll);
+      if (pendingDeepLink) {
+        if (Date.now() > pendingDeepLink.expiresAt) {
+          pendingDeepLink = null;
+        } else if (rows.length > 0) {
+          const found = findRowElementForScroll(
+            pendingDeepLink.gameKey,
+            pendingDeepLink.campaignId
+          );
+          if (found) {
+            deepLinkToScroll = pendingDeepLink;
+            pendingDeepLink = null;
+          }
         }
       }
     } while (rerunRequested);
   } finally {
-    isReconciling = false;
+    inFlightReconcile = null;
+  }
+  return deepLinkToScroll;
+}
+
+export async function reconcilePage(): Promise<void> {
+  if (isCleanedUp) {
+    return;
+  }
+  if (inFlightReconcile) {
+    rerunRequested = true;
+    return inFlightReconcile;
+  }
+
+  const result: { target: DeepLinkTarget | null } = { target: null };
+  const runPromise = (async () => {
+    result.target = await runReconcileLoop();
+  })();
+  inFlightReconcile = runPromise;
+  await runPromise;
+
+  if (result.target && !isCleanedUp && isDropsCampaignsPage()) {
+    await scrollToGame(result.target.gameKey, result.target.campaignId);
   }
 }
 
@@ -728,7 +847,10 @@ export function handleRouteChange(): void {
     return;
   }
 
-  pendingDeepLinkKey = extractDeepLinkGameKey(window.location.hash);
+  const target = extractDeepLinkTarget(window.location.hash);
+  if (target) {
+    queuePendingDeepLink(target);
+  }
   attachObserver();
   void reconcilePage();
 }
@@ -740,9 +862,9 @@ function handleHashChange(): void {
   const prevUrl = lastUrl;
   handleRouteChange();
   if (prevUrl === window.location.href && isDropsCampaignsPage()) {
-    const key = extractDeepLinkGameKey(window.location.hash);
-    if (key) {
-      pendingDeepLinkKey = key;
+    const target = extractDeepLinkTarget(window.location.hash);
+    if (target) {
+      queuePendingDeepLink(target);
       scheduleReconcile();
     }
   }
@@ -788,7 +910,19 @@ function handleRuntimeMessage(
     }
     case "SCROLL_TO_GAME": {
       void scrollToGame(message.gameKey, message.campaignId).then((found) => {
-        sendResponse({ ok: true, found });
+        let queued = false;
+        if (!found) {
+          const normalizedKey = normalizeGameKey(message.gameKey);
+          if (normalizedKey) {
+            queuePendingDeepLink({
+              gameKey: normalizedKey,
+              ...(message.campaignId ? { campaignId: message.campaignId } : {})
+            });
+            scheduleReconcile();
+            queued = true;
+          }
+        }
+        sendResponse({ ok: true, found, queued });
       });
       return true;
     }
@@ -883,7 +1017,10 @@ function initRouteTracking(): void {
 initRouteTracking();
 
 if (isDropsCampaignsPage()) {
-  pendingDeepLinkKey = extractDeepLinkGameKey(window.location.hash);
+  const target = extractDeepLinkTarget(window.location.hash);
+  if (target) {
+    queuePendingDeepLink(target);
+  }
   attachObserver();
   void reconcilePage();
 }
