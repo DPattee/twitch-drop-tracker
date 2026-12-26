@@ -3,8 +3,8 @@
 | Field | Value |
 |---|---|
 | **Project** | `twitch-drop-tracker` (Chrome Extension, Manifest V3) |
-| **Target Version** | `0.2.0` (baseline scaffold: `0.1.0` at commit `177c2e7`) |
-| **Status** | Approved Design — Implementation Pending |
+| **Current Version** | `0.3.0` (SemVer source of truth in `package.json`; stamped into `dist/manifest.json` at build time) |
+| **Status** | Implemented — Feature-complete through Phase 5 |
 | **Toolchain** | TypeScript (strict) · `esbuild` · Vitest · `jsdom` · `@types/chrome` |
 | **Build Output** | `dist/` (loaded unpacked in `chrome://extensions`) |
 | **Visual Overview** | [Spacefast Design Plan](https://twitch-drop-tracker-design-implementation-plan.space.fast/) *(private team Space)* |
@@ -76,6 +76,7 @@
 - **Toolchain & bundle rules:**
   - TypeScript (`strict: true`, `target: "ES2022"`, `moduleResolution: "bundler"`).
   - `esbuild` outputs to `dist/` (`background.js` as ESM with `"type": "module"`, `content.js` as **IIFE** for MV3 content-script compatibility, `popup/popup.js` and `options/options.js` as ESM).
+  - `package.json` (`version`) is the single SemVer source of truth; `scripts/build.mjs` and `scripts/manifestVersion.mjs` stamp `dist/manifest.json` on every build and `--watch` rebuild without ever mutating the tracked `manifest.json`.
   - Vitest runs pure unit and `jsdom` tests without touching Chrome runtime.
 
 ---
@@ -245,6 +246,21 @@ Legacy `v0.1.0` keys to migrate (and leave readable or remove after successful w
 | `.tdt-dimmed` | All watch-time drops collected (`REQ-08`) | `opacity: 0.45; filter: saturate(0.5);` (`:hover { opacity: 0.78; }`); suppresses both glows |
 | `.tdt-pill` / `.tdt-pill-urgent` / `.tdt-pill-collected` / `.tdt-pill-hidden` | Status pills | Compact `999px` badges for drop count (`1/3 drops`), `Ends in Xh`, `Collected`, and `Hidden` |
 | `.tdt-focus-pulse` | Scroll target feedback from popup click / notification | Short keyframe purple ring pulse on the target row |
+
+### 2.6 Build & Versioning Contract (`scripts/manifestVersion.mjs` & `scripts/build.mjs`)
+
+| Field / Behavior | Dev Builds (`npm run build` / `npm run watch`) | Release Builds (`npm run build:release`) |
+|---|---|---|
+| `version` | `<baseVersion>.<gitCommitCount>` (e.g., `0.3.0.27`); falls back to `<baseVersion>` | `<baseVersion>` (e.g., `0.3.0`) |
+| `version_name` | `<baseVersion> (<shortSha>[*] • HH:MM:SS)` (e.g., `0.3.0 (0c49a16 • 20:53:26)`) | Omitted (Chrome displays clean `version`) |
+| `name` / `action.default_title` | Appends ` (Dev)` for side-by-side install visibility (e.g., `Twitch Drop Tracker (Dev)`) | Kept clean (no ` (Dev)` suffix) |
+| `sourcemap` | Enabled in `--watch` mode (`isWatch && !isRelease`) | Disabled |
+
+- **`version` validation:** Base version from `package.json` must be 1–4 dot-separated integers in `0..65535`. Dev builds append the total git commit count (`git rev-list --count HEAD`) only when the base version has fewer than 4 segments and `0 <= commitCount <= 65535`; otherwise they fall back to `<baseVersion>`.
+- **`version_name` formatting:** Uses local 24-hour zero-padded `HH:MM:SS`, appends `*` to the short git SHA when `git status --porcelain` is non-empty, and falls back to `local` when git SHA is unavailable. Placed immediately after `version` in `dist/manifest.json` and stripped on release builds.
+- **Side-by-side dev naming:** `applyDevDisplayName()` appends ` (Dev)` idempotently to both `manifest.name` and `manifest.action.default_title` without double-appending if already present.
+- **Watch mode re-stamping:** A debounced esbuild `onEnd` plugin (`createManifestStampPlugin`, 50ms shared debounce) across all 4 entrypoints re-stamps `dist/manifest.json` on every successful rebuild (skipping the redundant initial build). `package.json`, `manifest.json`, and static assets are also watched, and static asset syncs never copy the raw source `manifest.json` over the stamped output.
+- **Tests & typing:** Unit tests live in `tests/manifestVersion.test.ts` with matching declarations in `scripts/manifestVersion.d.mts`.
 
 ---
 
