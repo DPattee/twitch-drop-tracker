@@ -16,11 +16,33 @@ export const LEGACY_SETTINGS_KEYS = [
   "enableNotifications"
 ] as const;
 
+export const ALLOWED_SCAN_INTERVALS = [0, 15, 30, 60] as const;
+
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   enableFiltering: true,
   enableNotifications: false,
   scanIntervalMinutes: 30
 };
+
+/**
+ * Clamps/maps arbitrary scan intervals onto the allowed selector values
+ * (`0` manual only, or nearest of `15 | 30 | 60` for positive numbers).
+ */
+export function normalizeScanInterval(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return DEFAULT_SETTINGS.scanIntervalMinutes;
+  }
+  if (value === 0) {
+    return 0;
+  }
+  if (value < 22.5) {
+    return 15;
+  }
+  if (value < 45) {
+    return 30;
+  }
+  return 60;
+}
 
 export const MAX_SHARD_BYTES = 6500;
 export const MAX_SYNC_ITEM_BYTES = 8192;
@@ -223,6 +245,94 @@ export function unpackShards(
   return result;
 }
 
+function pickPreferredEntry(
+  existing: GamePreference,
+  incoming: GamePreference
+): GamePreference {
+  if (incoming.updatedAt >= existing.updatedAt) {
+    return sanitizeGamePreference({
+      ...incoming,
+      ...(!incoming.twitchGameId && existing.twitchGameId
+        ? { twitchGameId: existing.twitchGameId }
+        : {}),
+      ...(!incoming.slug && existing.slug ? { slug: existing.slug } : {})
+    });
+  }
+
+  return sanitizeGamePreference({
+    ...existing,
+    ...(!existing.twitchGameId && incoming.twitchGameId
+      ? { twitchGameId: incoming.twitchGameId }
+      : {}),
+    ...(!existing.slug && incoming.slug ? { slug: incoming.slug } : {})
+  });
+}
+
+/**
+ * Deduplicates game preference records by `key` and non-empty `twitchGameId`,
+ * keeping the entry with the newest `updatedAt` and inheriting missing metadata.
+ */
+export function dedupePreferencesByTwitchGameId(
+  entries: GamePreference[]
+): GamePreference[] {
+  const byKey = new Map<string, GamePreference>();
+  const keyByGameId = new Map<string, string>();
+
+  const removeFromMaps = (entryKey: string): void => {
+    const existing = byKey.get(entryKey);
+    if (!existing) {
+      return;
+    }
+    byKey.delete(entryKey);
+    if (
+      existing.twitchGameId &&
+      keyByGameId.get(existing.twitchGameId) === entryKey
+    ) {
+      keyByGameId.delete(existing.twitchGameId);
+    }
+  };
+
+  for (const rawEntry of entries) {
+    if (!rawEntry || typeof rawEntry.key !== "string") {
+      continue;
+    }
+    const sanitized = sanitizeGamePreference(rawEntry);
+    if (!sanitized.key) {
+      continue;
+    }
+
+    let winner = sanitized;
+    const sameKeyExisting = byKey.get(winner.key);
+    if (sameKeyExisting) {
+      winner = pickPreferredEntry(sameKeyExisting, winner);
+      removeFromMaps(sameKeyExisting.key);
+    }
+
+    if (winner.twitchGameId) {
+      const sameIdKey = keyByGameId.get(winner.twitchGameId);
+      if (sameIdKey && sameIdKey !== winner.key) {
+        const sameIdExisting = byKey.get(sameIdKey);
+        if (sameIdExisting) {
+          winner = pickPreferredEntry(sameIdExisting, winner);
+          removeFromMaps(sameIdKey);
+          const displacedSameKey = byKey.get(winner.key);
+          if (displacedSameKey) {
+            winner = pickPreferredEntry(displacedSameKey, winner);
+            removeFromMaps(displacedSameKey.key);
+          }
+        }
+      }
+    }
+
+    byKey.set(winner.key, winner);
+    if (winner.twitchGameId) {
+      keyByGameId.set(winner.twitchGameId, winner.key);
+    }
+  }
+
+  return Array.from(byKey.values());
+}
+
 function normalizeSettings(raw: unknown): ExtensionSettings {
   if (!raw || typeof raw !== "object") {
     return { ...DEFAULT_SETTINGS };
@@ -237,17 +347,13 @@ function normalizeSettings(raw: unknown): ExtensionSettings {
       typeof obj.enableNotifications === "boolean"
         ? obj.enableNotifications
         : DEFAULT_SETTINGS.enableNotifications,
-    scanIntervalMinutes:
-      typeof obj.scanIntervalMinutes === "number" &&
-      Number.isFinite(obj.scanIntervalMinutes) &&
-      obj.scanIntervalMinutes >= 0
-        ? obj.scanIntervalMinutes
-        : DEFAULT_SETTINGS.scanIntervalMinutes
+    scanIntervalMinutes: normalizeScanInterval(obj.scanIntervalMinutes)
   };
 }
 
 export interface GameMetadataPatch {
   key: string;
+  displayName?: string;
   twitchGameId?: string;
   slug?: string;
   updatedAt?: number;
@@ -458,7 +564,26 @@ export async function setGamePreference(
     if (!sanitized.key) {
       return current;
     }
-    current[sanitized.key] = sanitized;
+
+    let inheritedSlug = current[sanitized.key]?.slug;
+    if (sanitized.twitchGameId) {
+      for (const [existingKey, existingEntry] of Object.entries(current)) {
+        if (
+          existingEntry.twitchGameId === sanitized.twitchGameId &&
+          existingKey !== sanitized.key
+        ) {
+          if (!inheritedSlug && existingEntry.slug) {
+            inheritedSlug = existingEntry.slug;
+          }
+          delete current[existingKey];
+        }
+      }
+    }
+
+    current[sanitized.key] = sanitizeGamePreference({
+      ...sanitized,
+      ...(!sanitized.slug && inheritedSlug ? { slug: inheritedSlug } : {})
+    });
     return writeGamePreferencesUnlocked(Object.values(current));
   });
 }
@@ -487,24 +612,71 @@ export async function mergeGamePreferences(
 ): Promise<Record<string, GamePreference>> {
   return withSyncLock(async () => {
     const current = await readGamePreferencesUnlocked();
-    for (const rawEntry of entries) {
-      if (!rawEntry || typeof rawEntry.key !== "string") {
+    const dedupedIncoming = dedupePreferencesByTwitchGameId(entries);
+
+    for (const incoming of dedupedIncoming) {
+      const existingByKey = current[incoming.key];
+      let existingById: GamePreference | undefined;
+      const duplicateIdKeys: string[] = [];
+      if (incoming.twitchGameId) {
+        for (const candidate of Object.values(current)) {
+          if (candidate.twitchGameId !== incoming.twitchGameId) {
+            continue;
+          }
+          if (!existingById || candidate.updatedAt > existingById.updatedAt) {
+            existingById = candidate;
+          }
+          if (candidate.key !== incoming.key) {
+            duplicateIdKeys.push(candidate.key);
+          }
+        }
+      }
+
+      if (!existingByKey && !existingById) {
+        current[incoming.key] = incoming;
         continue;
       }
-      const sanitized = sanitizeGamePreference(rawEntry);
-      if (!sanitized.key) {
+
+      if (existingById && existingById.key !== incoming.key) {
+        if (incoming.updatedAt >= existingById.updatedAt) {
+          for (const dupKey of duplicateIdKeys) {
+            delete current[dupKey];
+          }
+          let winner = sanitizeGamePreference({
+            ...incoming,
+            ...(!incoming.slug && existingById.slug
+              ? { slug: existingById.slug }
+              : {})
+          });
+          if (existingByKey) {
+            winner = pickPreferredEntry(existingByKey, winner);
+          }
+          current[winner.key] = winner;
+        }
         continue;
       }
-      current[sanitized.key] = sanitized;
+
+      const existing = existingByKey ?? existingById!;
+      if (incoming.updatedAt >= existing.updatedAt) {
+        current[existing.key] = sanitizeGamePreference({
+          ...incoming,
+          ...(!incoming.twitchGameId && existing.twitchGameId
+            ? { twitchGameId: existing.twitchGameId }
+            : {}),
+          ...(!incoming.slug && existing.slug ? { slug: existing.slug } : {})
+        });
+      }
     }
+
     return writeGamePreferencesUnlocked(Object.values(current));
   });
 }
 
 /**
- * Applies metadata patches (`twitchGameId`, `slug`) only to preferences that
- * still exist in current synced storage, preventing stale scans from
- * resurrecting games deleted while a scan was in flight.
+ * Applies metadata patches (`twitchGameId`, `slug`, and optional rename
+ * `key` / `displayName`) only to preferences that still exist in current
+ * synced storage, preventing stale scans from resurrecting deleted games
+ * and deduplicating stale keys sharing the same `twitchGameId`.
  */
 export async function patchExistingGamePreferences(
   patches: GameMetadataPatch[]
@@ -522,34 +694,125 @@ export async function patchExistingGamePreferences(
         continue;
       }
 
-      let target: GamePreference | undefined = current[patch.key];
-      if (!target && patch.twitchGameId) {
-        target = Object.values(current).find(
-          (entry) => entry.twitchGameId === patch.twitchGameId
-        );
+      const trimmedPatchKey = patch.key.trim().slice(0, MAX_KEY_LENGTH);
+      if (!trimmedPatchKey) {
+        continue;
+      }
+
+      const normalizedPatchGameId =
+        typeof patch.twitchGameId === "string"
+          ? patch.twitchGameId.trim().slice(0, MAX_TWITCH_GAME_ID_LENGTH)
+          : "";
+
+      const matchingEntries: GamePreference[] = [];
+      const seenKeys = new Set<string>();
+      if (normalizedPatchGameId) {
+        for (const entry of Object.values(current)) {
+          if (entry.twitchGameId === normalizedPatchGameId) {
+            matchingEntries.push(entry);
+            seenKeys.add(entry.key);
+          }
+        }
+      }
+
+      const keyMatch = current[trimmedPatchKey];
+      if (
+        keyMatch &&
+        !seenKeys.has(keyMatch.key) &&
+        (!normalizedPatchGameId ||
+          !keyMatch.twitchGameId ||
+          keyMatch.twitchGameId === normalizedPatchGameId)
+      ) {
+        matchingEntries.push(keyMatch);
+      }
+
+      let target: GamePreference | undefined;
+      for (const candidate of matchingEntries) {
+        if (!target) {
+          target = candidate;
+          continue;
+        }
+        if (candidate.updatedAt > target.updatedAt) {
+          target = candidate;
+        } else if (
+          candidate.updatedAt === target.updatedAt &&
+          candidate.key === trimmedPatchKey &&
+          target.key !== trimmedPatchKey
+        ) {
+          target = candidate;
+        }
       }
 
       if (!target) {
         continue;
       }
 
+      const targetGameId = target.twitchGameId || normalizedPatchGameId;
+      const isRename = Boolean(
+        target.twitchGameId &&
+          normalizedPatchGameId &&
+          target.twitchGameId === normalizedPatchGameId &&
+          trimmedPatchKey !== target.key
+      );
+
+      const finalKey = isRename ? trimmedPatchKey : target.key;
+      const nextDisplayName =
+        isRename && typeof patch.displayName === "string" && patch.displayName.trim()
+          ? patch.displayName.trim().slice(0, MAX_DISPLAY_NAME_LENGTH)
+          : target.displayName;
+
       const nextGameId =
-        !target.twitchGameId && patch.twitchGameId
-          ? patch.twitchGameId.trim().slice(0, MAX_TWITCH_GAME_ID_LENGTH)
+        !target.twitchGameId && normalizedPatchGameId
+          ? normalizedPatchGameId
           : undefined;
       const nextSlug =
-        !target.slug && patch.slug
+        typeof patch.slug === "string" &&
+        patch.slug.trim() &&
+        (!target.slug || isRename)
           ? patch.slug.trim().slice(0, MAX_METADATA_FIELD_LENGTH)
           : undefined;
 
-      if (!nextGameId && !nextSlug) {
+      const duplicateKeys: string[] = [];
+      if (targetGameId) {
+        for (const [existingKey, existingEntry] of Object.entries(current)) {
+          if (
+            existingEntry.twitchGameId === targetGameId &&
+            existingKey !== finalKey
+          ) {
+            duplicateKeys.push(existingKey);
+          }
+        }
+      }
+
+      if (
+        !isRename &&
+        !nextGameId &&
+        !nextSlug &&
+        duplicateKeys.length === 0
+      ) {
         continue;
       }
 
-      current[target.key] = sanitizeGamePreference({
+      const inheritedSlug =
+        nextSlug ??
+        target.slug ??
+        duplicateKeys
+          .map((dupKey) => current[dupKey]?.slug)
+          .find((slug): slug is string => Boolean(slug));
+
+      for (const dupKey of duplicateKeys) {
+        delete current[dupKey];
+      }
+      if (isRename) {
+        delete current[target.key];
+      }
+
+      current[finalKey] = sanitizeGamePreference({
         ...target,
+        key: finalKey,
+        displayName: nextDisplayName,
         ...(nextGameId ? { twitchGameId: nextGameId } : {}),
-        ...(nextSlug ? { slug: nextSlug } : {}),
+        ...(inheritedSlug ? { slug: inheritedSlug } : {}),
         updatedAt:
           typeof patch.updatedAt === "number" && Number.isFinite(patch.updatedAt)
             ? patch.updatedAt

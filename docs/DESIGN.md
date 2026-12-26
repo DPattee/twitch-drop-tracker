@@ -66,7 +66,8 @@
 - **Storage boundaries:**
   - `chrome.storage.sync`: `ExtensionSettings` + sharded `GamePreference[]` records (each shard strictly `<= 6500` UTF-8 bytes to stay safely beneath Chrome's `8192`-byte `QUOTA_BYTES_PER_ITEM` limit).
   - **Serialized write queue & quota guards:** All `chrome.storage.sync` read-modify-write operations execute sequentially through an in-process mutex (`withSyncLock` using unlocked internal readers/writers to prevent deadlocks). `GamePreference` fields are sanitized (`key` and `displayName` capped at `200` chars, `slug` at `200` chars, `twitchGameId` at `64` chars), single-item shard sizes are guarded against `8,192` bytes, and total sync payload size (`tdt_settings` + `tdt_games_meta` + shards) is checked against Chrome's `102,400`-byte `QUOTA_BYTES` limit before calling `chrome.storage.sync.set` (throwing `SyncQuotaError` on overflow).
-  - **Non-resurrecting metadata backfill:** Background `backfillGameMetadata` applies updates via `patchExistingGamePreferences`, which re-reads current synced preferences inside `withSyncLock` and skips any key removed while a scan was in flight.
+  - **Non-resurrecting metadata backfill & `twitchGameId` deduplication:** Background `backfillGameMetadata` applies updates via `patchExistingGamePreferences`, which re-reads current synced preferences inside `withSyncLock` and skips any key removed while a scan was in flight. When Twitch renames a game sharing an existing `twitchGameId`, `backfillGameMetadata`, `setGamePreference`, `mergeGamePreferences`, and manual add in Options update the single canonical record (removing stale duplicate keys) instead of creating conflicting `followed`/`ignored` entries.
+  - **Deterministic JSON import & scan-interval clamping:** `mergeGamePreferences` and JSON backup import deduplicate by `key` and `twitchGameId` using newest-`updatedAt` conflict resolution (imported entries lacking a positive `updatedAt` default to `0` so newer local edits win). `normalizeScanInterval` maps `scanIntervalMinutes` onto `0 | 15 | 30 | 60` (positive values map to the nearest of `15`, `30`, `60`, preventing tiny floats such as `0.001` from snapping to `0` or injecting custom `<option>` elements).
   - **Graceful UI quota/rate-limit handling:** `content.ts` (`.tdt-toast` rendered via `textContent` + immediate re-reconcile) and `options.ts` (`setFeedback` while keeping undo state and UI inputs consistent with storage) catch sync quota and `MAX_WRITE_OPERATIONS_PER_MINUTE` rejections instead of throwing unhandled rejections.
   - `chrome.storage.local`: `CampaignCache` + `tdt_notified_campaigns` (pruned after 30 days). Never store campaign snapshots or notification maps in `sync`.
   - Legacy `v0.1.0` migration: On first read/install, migrate top-level `enableFiltering` and `enableNotifications` keys into `tdt_settings` if `tdt_settings` is absent.
@@ -473,17 +474,17 @@ Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
   - **General Settings** (instant auto-save with transient `"Saved"` indicator):
     - Enable campaign filtering on `/drops/campaigns`
     - Enable active campaign notifications
-    - Background scan interval selector (`0` Manual only / `15` / `30` / `60` min)
+    - Background scan interval selector (`0` Manual only / `15` / `30` / `60` min, strictly clamped via `normalizeScanInterval`)
   - **Followed & Ignored Games:**
     - Search input filtering both lists live by display name.
-    - Manual **Add game** input with `Add to Followed` and `Add to Ignored` buttons (normalizes key via `normalizeGameKey`).
+    - Manual **Add game** input with `Add to Followed` and `Add to Ignored` buttons (normalizes key via `normalizeGameKey` and deduplicates by `twitchGameId` from `tdt_campaign_cache` / existing preferences).
     - Responsive two-column layout (stacked on narrow screens):
       - **Followed Games (count):** display name, live `"Active drop"` badge if present in `tdt_campaign_cache`, `Un-follow` button, secondary `Move to Ignored` button.
       - **Ignored Games (count):** display name, `Un-ignore` button, secondary `Move to Followed` button.
     - Inline **Undo** toast banner whenever a game is removed.
   - **Backup & Reset:**
     - `Export JSON` (downloads `twitch-drop-tracker-backup.json` matching `BackupPayload`).
-    - `Import JSON` (validates schema, merges cleanly via `mergeGamePreferences`).
+    - `Import JSON` (validates schema, clamps `scanIntervalMinutes` to `0 | 15 | 30 | 60`, deduplicates by `key`/`twitchGameId`, and merges via `mergeGamePreferences` with newest `updatedAt` winning).
     - `Reset Settings` (toggles/interval only) and separate guarded `Clear All Games` (requires inline confirmation).
   - Subscribes to `chrome.storage.onChanged` so Follow/Ignore clicks on an open `/drops/campaigns` tab appear live.
 - **Exit Gate Commands:**

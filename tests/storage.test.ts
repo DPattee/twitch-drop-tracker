@@ -21,6 +21,7 @@ import {
   markCampaignsNotified,
   mergeGamePreferences,
   migrateLegacySettings,
+  normalizeScanInterval,
   onStorageChanged,
   packShards,
   patchExistingGamePreferences,
@@ -462,6 +463,170 @@ describe("chrome.storage wrapper", () => {
         new Error(`QUOTA_BYTES (${MAX_SYNC_TOTAL_BYTES}) exceeded`)
       )
     ).toContain("102,400");
+  });
+
+  it("replaces old key via setGamePreference when same twitchGameId is saved under a renamed key", async () => {
+    await setGamePreference({
+      key: "old game name",
+      displayName: "Old Game Name",
+      status: "ignored",
+      twitchGameId: "424242",
+      slug: "old-game-slug",
+      updatedAt: 100
+    });
+
+    const afterRename = await setGamePreference({
+      key: "new game name",
+      displayName: "New Game Name",
+      status: "followed",
+      twitchGameId: "424242",
+      updatedAt: 200
+    });
+
+    expect(afterRename["old game name"]).toBeUndefined();
+    expect(afterRename["new game name"]).toEqual({
+      key: "new game name",
+      displayName: "New Game Name",
+      status: "followed",
+      twitchGameId: "424242",
+      slug: "old-game-slug",
+      updatedAt: 200
+    });
+    expect(Object.keys(await getGamePreferences())).toEqual(["new game name"]);
+  });
+
+  it("resolves mergeGamePreferences conflicts deterministically by newest updatedAt across key renames", async () => {
+    await replaceAllGamePreferences([
+      {
+        key: "game alpha",
+        displayName: "Game Alpha",
+        status: "followed",
+        twitchGameId: "111",
+        slug: "game-alpha",
+        updatedAt: 500
+      },
+      {
+        key: "old beta",
+        displayName: "Old Beta",
+        status: "ignored",
+        twitchGameId: "222",
+        slug: "beta-slug",
+        updatedAt: 500
+      }
+    ]);
+
+    await mergeGamePreferences([
+      // Older incoming (same key) must NOT overwrite newer local
+      {
+        key: "game alpha",
+        displayName: "Game Alpha Stale",
+        status: "ignored",
+        updatedAt: 100
+      },
+      // Older incoming (different key, same twitchGameId) must NOT replace newer local
+      {
+        key: "stale beta rename",
+        displayName: "Stale Beta Rename",
+        status: "followed",
+        twitchGameId: "222",
+        updatedAt: 400
+      }
+    ]);
+
+    const afterOlderMerge = await getGamePreferences();
+    expect(afterOlderMerge["game alpha"].status).toBe("followed");
+    expect(afterOlderMerge["old beta"].status).toBe("ignored");
+    expect(afterOlderMerge["stale beta rename"]).toBeUndefined();
+
+    // Newer incoming across key rename replaces old key and inherits missing slug
+    await mergeGamePreferences([
+      {
+        key: "new beta",
+        displayName: "New Beta",
+        status: "followed",
+        twitchGameId: "222",
+        updatedAt: 800
+      },
+      // Duplicate within incoming batch: newest wins
+      {
+        key: "gamma v1",
+        displayName: "Gamma V1",
+        status: "ignored",
+        twitchGameId: "333",
+        updatedAt: 300
+      },
+      {
+        key: "gamma v2",
+        displayName: "Gamma V2",
+        status: "followed",
+        twitchGameId: "333",
+        updatedAt: 900
+      }
+    ]);
+
+    const afterNewerMerge = await getGamePreferences();
+    expect(afterNewerMerge["old beta"]).toBeUndefined();
+    expect(afterNewerMerge["new beta"]).toEqual({
+      key: "new beta",
+      displayName: "New Beta",
+      status: "followed",
+      twitchGameId: "222",
+      slug: "beta-slug",
+      updatedAt: 800
+    });
+    expect(afterNewerMerge["gamma v1"]).toBeUndefined();
+    expect(afterNewerMerge["gamma v2"].status).toBe("followed");
+  });
+
+  it("patchExistingGamePreferences renames key and displayName in place and prunes duplicate stale keys for same twitchGameId", async () => {
+    await replaceAllGamePreferences([
+      {
+        key: "legacy name",
+        displayName: "Legacy Name",
+        status: "followed",
+        twitchGameId: "777",
+        slug: "legacy-slug",
+        updatedAt: 100
+      },
+      {
+        key: "duplicate stale",
+        displayName: "Duplicate Stale",
+        status: "ignored",
+        twitchGameId: "777",
+        updatedAt: 50
+      }
+    ]);
+
+    const patched = await patchExistingGamePreferences([
+      {
+        key: "renamed game",
+        displayName: "Renamed Game",
+        twitchGameId: "777",
+        slug: "renamed-slug",
+        updatedAt: 300
+      }
+    ]);
+
+    expect(Object.keys(patched)).toEqual(["renamed game"]);
+    expect(patched["renamed game"]).toEqual({
+      key: "renamed game",
+      displayName: "Renamed Game",
+      status: "followed",
+      twitchGameId: "777",
+      slug: "renamed-slug",
+      updatedAt: 300
+    });
+  });
+
+  it("normalizes scanIntervalMinutes onto allowed selector values", () => {
+    expect(normalizeScanInterval(0)).toBe(0);
+    expect(normalizeScanInterval(0.001)).toBe(15);
+    expect(normalizeScanInterval(20)).toBe(15);
+    expect(normalizeScanInterval(25)).toBe(30);
+    expect(normalizeScanInterval(120)).toBe(60);
+    expect(normalizeScanInterval(-1)).toBe(30);
+    expect(normalizeScanInterval(Number.NaN)).toBe(30);
+    expect(normalizeScanInterval(undefined)).toBe(30);
   });
 
   it("stores campaign cache and notified IDs strictly in local storage and prunes notified IDs after 30 days", async () => {

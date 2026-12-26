@@ -3,12 +3,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import optionsHtml from "../src/options/options.html?raw";
 import {
+  CAMPAIGN_CACHE_KEY,
   GAMES_META_KEY,
   GAMES_SHARD_PREFIX,
   SETTINGS_KEY,
+  getGamePreferences,
+  getSettings,
   packShards
 } from "../src/shared/storage";
-import type { GamePreference } from "../src/shared/types";
+import type { CampaignCache, GamePreference } from "../src/shared/types";
 
 type ChangeListener = (
   changes: Record<string, chrome.storage.StorageChange>,
@@ -347,5 +350,158 @@ describe("options page storage quota and rate-limit error handling", () => {
     expect(document.querySelectorAll("#followed-list .game-row")).toHaveLength(1);
 
     await flushPromises();
+  });
+
+  it("clamps imported scanIntervalMinutes like 0.001 to 15 without injecting custom options and respects updatedAt conflicts", async () => {
+    await initOptionsPage([
+      {
+        key: "local newer",
+        displayName: "Local Newer",
+        status: "followed",
+        twitchGameId: "1001",
+        updatedAt: 5000
+      },
+      {
+        key: "old local name",
+        displayName: "Old Local Name",
+        status: "ignored",
+        twitchGameId: "2002",
+        slug: "old-slug",
+        updatedAt: 1000
+      }
+    ]);
+
+    const { parseAndValidateBackup } = await import("../src/options/options");
+    const importJson = JSON.stringify({
+      version: 2,
+      exportedAt: "2026-12-26T00:00:00.000Z",
+      settings: {
+        enableFiltering: false,
+        scanIntervalMinutes: 0.001
+      },
+      games: [
+        // Missing updatedAt -> defaults to 0 -> must NOT overwrite Local Newer (updatedAt 5000)
+        {
+          key: "local newer",
+          displayName: "Local Newer Overwrite Attempt",
+          status: "ignored",
+          twitchGameId: "1001"
+        },
+        // Newer timestamp across key rename -> replaces Old Local Name
+        {
+          key: "new imported name",
+          displayName: "New Imported Name",
+          status: "followed",
+          twitchGameId: "2002",
+          updatedAt: 9000
+        }
+      ]
+    });
+
+    const parsed = parseAndValidateBackup(importJson);
+    expect(parsed.settings.scanIntervalMinutes).toBe(15);
+    expect(parsed.games.find((g) => g.key === "local newer")?.updatedAt).toBe(0);
+
+    const importInput = document.getElementById("import-input") as HTMLInputElement;
+    const backupFeedback = document.getElementById(
+      "backup-feedback"
+    ) as HTMLParagraphElement;
+    const scanSelect = document.getElementById("scan-interval") as HTMLSelectElement;
+
+    const file = new File([importJson], "backup.json", {
+      type: "application/json"
+    });
+    Object.defineProperty(importInput, "files", {
+      value: [file],
+      configurable: true
+    });
+    importInput.dispatchEvent(new Event("change"));
+
+    await vi.waitFor(() => {
+      expect(backupFeedback.hidden).toBe(false);
+      expect(backupFeedback.classList.contains("is-success")).toBe(true);
+    });
+
+    // Scan interval select only ever contains the 4 canonical options and selects "15"
+    expect(Array.from(scanSelect.options).map((opt) => opt.value)).toEqual([
+      "0",
+      "15",
+      "30",
+      "60"
+    ]);
+    expect(scanSelect.value).toBe("15");
+    expect((await getSettings()).scanIntervalMinutes).toBe(15);
+
+    const prefs = await getGamePreferences();
+    expect(prefs["local newer"].status).toBe("followed");
+    expect(prefs["old local name"]).toBeUndefined();
+    expect(prefs["new imported name"]).toEqual({
+      key: "new imported name",
+      displayName: "New Imported Name",
+      status: "followed",
+      twitchGameId: "2002",
+      slug: "old-slug",
+      updatedAt: 9000
+    });
+  });
+
+  it("links twitchGameId from campaign cache on manual Add game and deduplicates renamed games", async () => {
+    const cache: CampaignCache = {
+      fetchedAt: 1_700_000_000_000,
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [
+        {
+          id: "camp-1",
+          name: "Season Drops",
+          gameId: "55555",
+          gameName: "New Game Title",
+          gameKey: "new game title",
+          gameSlug: "new-game-title",
+          status: "ACTIVE",
+          startAt: "2026-12-20T00:00:00Z",
+          endAt: "2026-12-30T00:00:00Z",
+          watchDrops: [],
+          ignoredSubDropCount: 0
+        }
+      ]
+    };
+    localArea._raw.set(CAMPAIGN_CACHE_KEY, cache);
+
+    await initOptionsPage([
+      {
+        key: "old game title",
+        displayName: "Old Game Title",
+        status: "ignored",
+        twitchGameId: "55555",
+        updatedAt: 100
+      }
+    ]);
+
+    const input = document.getElementById("add-game-input") as HTMLInputElement;
+    const form = document.getElementById("add-game-form") as HTMLFormElement;
+    const feedback = document.getElementById(
+      "add-game-feedback"
+    ) as HTMLParagraphElement;
+
+    input.value = "New Game Title";
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+
+    await vi.waitFor(() => {
+      expect(feedback.hidden).toBe(false);
+      expect(feedback.classList.contains("is-success")).toBe(true);
+    });
+
+    const prefs = await getGamePreferences();
+    expect(prefs["old game title"]).toBeUndefined();
+    expect(prefs["new game title"]).toMatchObject({
+      key: "new game title",
+      displayName: "New Game Title",
+      status: "followed",
+      twitchGameId: "55555",
+      slug: "new-game-title"
+    });
+    expect(document.querySelectorAll("#followed-list .game-row")).toHaveLength(1);
+    expect(document.querySelectorAll("#ignored-list .game-row")).toHaveLength(0);
   });
 });

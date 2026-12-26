@@ -3,7 +3,7 @@ import {
   getBadgeSummary
 } from "../shared/campaignEvaluator";
 import type { RuntimeRequest } from "../shared/messages";
-import { matchGamePreference } from "../shared/normalize";
+import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
 import {
   CAMPAIGN_CACHE_KEY,
   GAMES_META_KEY,
@@ -91,27 +91,43 @@ async function backfillGameMetadata(
       continue;
     }
 
+    const normalizedCampaignKey = normalizeGameKey(campaign.gameName);
+    const isRenamed = Boolean(
+      matched.twitchGameId &&
+        campaign.gameId &&
+        matched.twitchGameId === campaign.gameId &&
+        normalizedCampaignKey &&
+        normalizedCampaignKey !== matched.key
+    );
+
     const existingPatch = pendingPatches.get(matched.key);
     const hasGameId = Boolean(matched.twitchGameId || existingPatch?.twitchGameId);
     const hasSlug = Boolean(matched.slug || existingPatch?.slug);
     const needsGameId = Boolean(!hasGameId && campaign.gameId);
-    const needsSlug = Boolean(!hasSlug && campaign.gameSlug);
+    const needsSlug = Boolean((!hasSlug || isRenamed) && campaign.gameSlug);
 
-    if (!needsGameId && !needsSlug) {
+    if (!isRenamed && !needsGameId && !needsSlug) {
       continue;
     }
 
     pendingPatches.set(matched.key, {
-      key: matched.key,
+      key: isRenamed
+        ? normalizedCampaignKey
+        : existingPatch?.key ?? matched.key,
+      ...(isRenamed
+        ? { displayName: campaign.gameName }
+        : existingPatch?.displayName
+          ? { displayName: existingPatch.displayName }
+          : {}),
       ...(existingPatch?.twitchGameId
         ? { twitchGameId: existingPatch.twitchGameId }
-        : needsGameId
+        : needsGameId || isRenamed
           ? { twitchGameId: campaign.gameId }
           : {}),
-      ...(existingPatch?.slug
-        ? { slug: existingPatch.slug }
-        : needsSlug
-          ? { slug: campaign.gameSlug }
+      ...(needsSlug
+        ? { slug: campaign.gameSlug }
+        : existingPatch?.slug
+          ? { slug: existingPatch.slug }
           : {}),
       updatedAt: Date.now()
     });
