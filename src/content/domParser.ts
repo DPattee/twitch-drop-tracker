@@ -1,3 +1,4 @@
+import { ENDING_SOON_MS } from "../shared/campaignEvaluator";
 import { formatTimeRemaining, normalizeGameKey } from "../shared/normalize";
 import type { GamePreferenceStatus } from "../shared/types";
 
@@ -16,6 +17,7 @@ export interface RowControlState {
   isTempRevealed: boolean;
   shouldDim: boolean;
   isEndingSoon: boolean;
+  isDropStatusUnknown?: boolean;
   msRemaining: number;
   totalWatchDrops: number;
   collectedWatchDrops: number;
@@ -1038,10 +1040,23 @@ export function mountRowControls(
   if (state.shouldDim) {
     refs.pillsEl.appendChild(createPill("Collected", "tdt-pill-collected"));
   }
-  if (state.isEndingSoon && !state.shouldDim) {
-    refs.pillsEl.appendChild(
-      createPill(`Ends in ${formatTimeRemaining(state.msRemaining)}`, "tdt-pill-urgent")
-    );
+  if (!state.shouldDim) {
+    if (state.isEndingSoon) {
+      refs.pillsEl.appendChild(
+        createPill(`Ends in ${formatTimeRemaining(state.msRemaining)}`, "tdt-pill-urgent")
+      );
+    } else if (
+      state.isDropStatusUnknown &&
+      state.msRemaining > 0 &&
+      state.msRemaining <= ENDING_SOON_MS
+    ) {
+      refs.pillsEl.appendChild(
+        createPill(`Ends in ${formatTimeRemaining(state.msRemaining)}`)
+      );
+    }
+  }
+  if (state.isDropStatusUnknown && !state.shouldDim) {
+    refs.pillsEl.appendChild(createPill("Drop status unknown"));
   }
   if (state.totalWatchDrops > 0 && !state.shouldDim) {
     refs.pillsEl.appendChild(

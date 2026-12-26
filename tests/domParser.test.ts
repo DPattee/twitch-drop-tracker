@@ -364,4 +364,67 @@ describe("mountRowControls", () => {
       controlsEl.querySelector(".tdt-btn-follow")?.getAttribute("aria-label")
     ).toContain(maliciousName);
   });
+
+  it("renders non-urgent informational Ends in Xh and Drop status unknown pills when isDropStatusUnknown is true", () => {
+    document.body.innerHTML = `
+      <main>
+        <div class="row">
+          <button aria-expanded="false">
+            <img src="box.jpg" alt="VALORANT" />
+            <h3>VALORANT</h3>
+            <span>Dec 21 - Dec 28, 2026</span>
+          </button>
+        </div>
+      </main>
+    `;
+
+    const [row] = findCampaignRowElements(document);
+    const controlsEl = mountRowControls(
+      row,
+      {
+        preference: "followed",
+        isTempRevealed: false,
+        shouldDim: false,
+        isEndingSoon: false,
+        isDropStatusUnknown: true,
+        msRemaining: 6 * 60 * 60 * 1000,
+        totalWatchDrops: 0,
+        collectedWatchDrops: 0,
+        gameName: "VALORANT"
+      },
+      { onToggleFollow: vi.fn(), onToggleIgnore: vi.fn() }
+    );
+
+    const pills = Array.from(controlsEl.querySelectorAll(".tdt-pill"));
+    expect(pills.map((el) => el.textContent)).toEqual([
+      "Ends in 6h",
+      "Drop status unknown"
+    ]);
+    expect(controlsEl.querySelector(".tdt-pill-urgent")).toBeNull();
+    expect(pills[0].classList.contains("tdt-pill-urgent")).toBe(false);
+
+    // When msRemaining is beyond 48h, only Drop status unknown pill renders.
+    mountRowControls(
+      row,
+      {
+        preference: "neutral",
+        isTempRevealed: false,
+        shouldDim: false,
+        isEndingSoon: false,
+        isDropStatusUnknown: true,
+        msRemaining: 72 * 60 * 60 * 1000,
+        totalWatchDrops: 0,
+        collectedWatchDrops: 0,
+        gameName: "VALORANT"
+      },
+      { onToggleFollow: vi.fn(), onToggleIgnore: vi.fn() }
+    );
+
+    expect(
+      Array.from(controlsEl.querySelectorAll(".tdt-pill")).map(
+        (el) => el.textContent
+      )
+    ).toEqual(["Drop status unknown"]);
+    expect(controlsEl.querySelector(".tdt-pill-urgent")).toBeNull();
+  });
 });
