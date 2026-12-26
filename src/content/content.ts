@@ -19,14 +19,22 @@ import {
   mountRowControls,
   type ParsedCampaignRow
 } from "./domParser";
+import {
+  applyTempOnlyFollowed,
+  applyTempShowHidden,
+  computeRowVisibility
+} from "./rowVisibility";
 
 const RECONCILE_DEBOUNCE_MS = 100;
 const INITIAL_REFRESH_STALE_MS = 5 * 60 * 1000;
 const FOCUS_PULSE_MS = 1800;
 
 let tempShowHidden = false;
+let tempOnlyFollowed = false;
 let hiddenCount = 0;
 let visibleCount = 0;
+let followedCount = 0;
+let nonFollowedCount = 0;
 let hasTriggeredInitialRefresh = false;
 let lastUrl = window.location.href;
 let wasOnDropsCampaignsPage = false;
@@ -49,7 +57,10 @@ function buildPageStatus(): PageStatusResponse {
     isDropsCampaignsPage: isDropsCampaignsPage(),
     hiddenCount,
     visibleCount,
-    tempShowHidden
+    followedCount,
+    nonFollowedCount,
+    tempShowHidden,
+    tempOnlyFollowed
   };
 }
 
@@ -72,8 +83,11 @@ function extractDeepLinkGameKey(hash: string): string | null {
 
 function resetPageState(): void {
   tempShowHidden = false;
+  tempOnlyFollowed = false;
   hiddenCount = 0;
   visibleCount = 0;
+  followedCount = 0;
+  nonFollowedCount = 0;
   hasTriggeredInitialRefresh = false;
   pendingDeepLinkKey = null;
 }
@@ -222,9 +236,16 @@ async function scrollToGame(
   }
 
   if (rowEl.classList.contains("tdt-hidden-row")) {
-    tempShowHidden = true;
-    await reconcilePage();
-    rowEl = findRowElementForScroll(gameKey, campaignId) ?? rowEl;
+    if (tempOnlyFollowed) {
+      tempOnlyFollowed = false;
+      await reconcilePage();
+      rowEl = findRowElementForScroll(gameKey, campaignId) ?? rowEl;
+    }
+    if (rowEl.classList.contains("tdt-hidden-row")) {
+      tempShowHidden = true;
+      await reconcilePage();
+      rowEl = findRowElementForScroll(gameKey, campaignId) ?? rowEl;
+    }
   }
 
   rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -281,6 +302,8 @@ async function reconcilePage(): Promise<void> {
 
       let nextHiddenCount = 0;
       let nextVisibleCount = 0;
+      let nextFollowedCount = 0;
+      let nextNonFollowedCount = 0;
 
       for (const row of rows) {
         const pref = matchGamePreference({ name: row.gameName }, prefs);
@@ -324,18 +347,42 @@ async function reconcilePage(): Promise<void> {
           }
         }
 
-        const isIgnoredHidden =
-          settings.enableFiltering && preference === "ignored";
-        const isTempRevealed = isIgnoredHidden && tempShowHidden;
+        const visibility = computeRowVisibility({
+          preference,
+          enableFiltering: settings.enableFiltering,
+          tempShowHidden,
+          tempOnlyFollowed
+        });
 
-        if (isIgnoredHidden) {
+        if (visibility.isIgnoredHidden) {
           nextHiddenCount += 1;
-          row.rowEl.classList.toggle("tdt-temp-revealed", tempShowHidden);
-          row.rowEl.classList.toggle("tdt-hidden-row", !tempShowHidden);
-          row.rowEl.classList.remove("tdt-dimmed", "tdt-glow-expiring");
+        }
+        if (preference === "followed") {
+          nextFollowedCount += 1;
+        } else {
+          nextNonFollowedCount += 1;
+        }
+        if (!visibility.isHidden) {
+          nextVisibleCount += 1;
+        }
+
+        if (visibility.isHidden) {
+          row.rowEl.classList.add("tdt-hidden-row");
+          row.rowEl.classList.remove(
+            "tdt-temp-revealed",
+            "tdt-dimmed",
+            "tdt-glow-expiring"
+          );
+          row.titleEl.classList.remove("tdt-glow-followed");
+        } else if (visibility.isTempRevealed) {
+          row.rowEl.classList.add("tdt-temp-revealed");
+          row.rowEl.classList.remove(
+            "tdt-hidden-row",
+            "tdt-dimmed",
+            "tdt-glow-expiring"
+          );
           row.titleEl.classList.remove("tdt-glow-followed");
         } else {
-          nextVisibleCount += 1;
           row.rowEl.classList.remove("tdt-hidden-row", "tdt-temp-revealed");
 
           if (shouldDim) {
@@ -349,11 +396,11 @@ async function reconcilePage(): Promise<void> {
           }
         }
 
-        mountRowControls(
+        const controlsEl = mountRowControls(
           row,
           {
             preference,
-            isTempRevealed,
+            isTempRevealed: visibility.isTempRevealed,
             shouldDim,
             isEndingSoon,
             msRemaining,
@@ -370,10 +417,15 @@ async function reconcilePage(): Promise<void> {
             }
           }
         );
+        if (!row.rowEl.contains(controlsEl)) {
+          controlsEl.classList.toggle("tdt-hidden-row", visibility.isHidden);
+        }
       }
 
       hiddenCount = nextHiddenCount;
       visibleCount = nextVisibleCount;
+      followedCount = nextFollowedCount;
+      nonFollowedCount = nextNonFollowedCount;
 
       if (pendingDeepLinkKey && rows.length > 0) {
         const keyToScroll = pendingDeepLinkKey;
@@ -458,7 +510,24 @@ chrome.runtime.onMessage.addListener(
         return false;
       }
       case "SET_TEMP_SHOW_HIDDEN": {
-        tempShowHidden = Boolean(message.enabled);
+        const next = applyTempShowHidden(
+          { tempShowHidden, tempOnlyFollowed },
+          Boolean(message.enabled)
+        );
+        tempShowHidden = next.tempShowHidden;
+        tempOnlyFollowed = next.tempOnlyFollowed;
+        void reconcilePage().then(() => {
+          sendResponse(buildPageStatus());
+        });
+        return true;
+      }
+      case "SET_TEMP_ONLY_FOLLOWED": {
+        const next = applyTempOnlyFollowed(
+          { tempShowHidden, tempOnlyFollowed },
+          Boolean(message.enabled)
+        );
+        tempShowHidden = next.tempShowHidden;
+        tempOnlyFollowed = next.tempOnlyFollowed;
         void reconcilePage().then(() => {
           sendResponse(buildPageStatus());
         });

@@ -7,7 +7,10 @@ export interface PageStatusResponse {
   isDropsCampaignsPage: boolean;
   hiddenCount: number;
   visibleCount: number;
+  followedCount: number;
+  nonFollowedCount: number;
   tempShowHidden: boolean;
+  tempOnlyFollowed: boolean;
 }
 
 export interface RefreshCampaignsResponse {
@@ -18,6 +21,7 @@ export interface RefreshCampaignsResponse {
 export type RuntimeRequest =
   | { type: "GET_PAGE_STATUS" }
   | { type: "SET_TEMP_SHOW_HIDDEN"; enabled: boolean }
+  | { type: "SET_TEMP_ONLY_FOLLOWED"; enabled: boolean }
   | { type: "SCROLL_TO_GAME"; gameKey: string; campaignId?: string }
   | { type: "REFRESH_CAMPAIGNS" }
   | { type: "CAMPAIGN_DATA_UPDATED"; fetchedAt: number }

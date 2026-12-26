@@ -45,8 +45,11 @@ const openCampaignsBtn = document.getElementById(
 const toggleHiddenBtn = document.getElementById(
   "toggle-hidden-btn"
 ) as HTMLButtonElement | null;
-const toggleHiddenHint = document.getElementById(
-  "toggle-hidden-hint"
+const toggleFollowedBtn = document.getElementById(
+  "toggle-followed-btn"
+) as HTMLButtonElement | null;
+const pageControlsHint = document.getElementById(
+  "page-controls-hint"
 ) as HTMLParagraphElement | null;
 const statusDot = document.getElementById(
   "status-dot"
@@ -80,7 +83,7 @@ let activeTabId: number | null = null;
 let pageStatus: PageStatusResponse | null = null;
 let tabState: TabState = "not_twitch";
 let isRefreshing = false;
-let isTogglingHidden = false;
+let isTogglingPageControl = false;
 let transientErrorMessage: string | null = null;
 
 function setBadge(el: HTMLElement | null, enabled: boolean): void {
@@ -103,42 +106,77 @@ function setStatus(text: string, stateClass: "" | "active" | "warning"): void {
   }
 }
 
-function renderToggleHiddenControl(): void {
-  if (!toggleHiddenBtn || !toggleHiddenHint) {
+function renderPageControls(): void {
+  if (!toggleHiddenBtn || !toggleFollowedBtn || !pageControlsHint) {
     return;
   }
 
-  const canToggle =
-    tabState === "campaigns" &&
-    activeTabId !== null &&
+  const onCampaigns =
+    tabState === "campaigns" && activeTabId !== null && pageStatus !== null;
+
+  const canToggleHidden =
+    onCampaigns &&
     pageStatus !== null &&
-    pageStatus.hiddenCount > 0;
+    (pageStatus.tempShowHidden || pageStatus.hiddenCount > 0);
+  const canToggleFollowed =
+    onCampaigns &&
+    pageStatus !== null &&
+    (pageStatus.tempOnlyFollowed || pageStatus.nonFollowedCount > 0);
 
-  if (canToggle && pageStatus) {
-    const count = pageStatus.hiddenCount;
-    toggleHiddenBtn.disabled = isTogglingHidden;
+  if (canToggleHidden && pageStatus) {
+    toggleHiddenBtn.disabled = isTogglingPageControl;
     toggleHiddenBtn.classList.toggle("is-active", pageStatus.tempShowHidden);
+    toggleHiddenBtn.setAttribute(
+      "aria-pressed",
+      pageStatus.tempShowHidden ? "true" : "false"
+    );
     toggleHiddenBtn.textContent = pageStatus.tempShowHidden
-      ? `Re-hide ignored (${count})`
-      : `Temporarily show hidden (${count})`;
-    toggleHiddenHint.textContent = "";
-    toggleHiddenHint.hidden = true;
-    return;
+      ? `Re-hide ignored (${pageStatus.hiddenCount})`
+      : `Temporarily show hidden (${pageStatus.hiddenCount})`;
+  } else {
+    toggleHiddenBtn.disabled = true;
+    toggleHiddenBtn.classList.remove("is-active");
+    toggleHiddenBtn.setAttribute("aria-pressed", "false");
+    toggleHiddenBtn.textContent =
+      onCampaigns && pageStatus
+        ? `Temporarily show hidden (${pageStatus.hiddenCount})`
+        : "Temporarily show hidden (0)";
   }
 
-  toggleHiddenBtn.disabled = true;
-  toggleHiddenBtn.classList.remove("is-active");
-  toggleHiddenBtn.textContent = "Temporarily show hidden (0)";
+  toggleFollowedBtn.title =
+    "Hide ignored and neutral rows until the page is refreshed";
+  if (canToggleFollowed && pageStatus) {
+    toggleFollowedBtn.disabled = isTogglingPageControl;
+    toggleFollowedBtn.classList.toggle("is-active", pageStatus.tempOnlyFollowed);
+    toggleFollowedBtn.setAttribute(
+      "aria-pressed",
+      pageStatus.tempOnlyFollowed ? "true" : "false"
+    );
+    toggleFollowedBtn.textContent = pageStatus.tempOnlyFollowed
+      ? "Show all games"
+      : "Temporarily only show followed";
+  } else {
+    toggleFollowedBtn.disabled = true;
+    toggleFollowedBtn.classList.remove("is-active");
+    toggleFollowedBtn.setAttribute("aria-pressed", "false");
+    toggleFollowedBtn.textContent = "Temporarily only show followed";
+  }
 
-  let hintText = "Open /drops/campaigns to reveal hidden rows.";
-  if (tabState === "needs_reload") {
+  let hintText = "";
+  if (tabState === "not_twitch" || tabState === "other_twitch") {
+    hintText = "Open /drops/campaigns to use temporary view controls.";
+  } else if (tabState === "needs_reload") {
     hintText = "Reload the Twitch tab to activate controls.";
-  } else if (tabState === "campaigns") {
-    hintText = "No ignored campaigns hidden on this page.";
+  } else if (onCampaigns && pageStatus?.tempOnlyFollowed) {
+    hintText = "Showing followed games only until page refresh.";
+  } else if (onCampaigns && pageStatus?.tempShowHidden) {
+    hintText = "Showing hidden ignored games until page refresh.";
+  } else if (onCampaigns && !canToggleHidden && !canToggleFollowed) {
+    hintText = "No campaign rows detected on this page.";
   }
 
-  toggleHiddenHint.textContent = hintText;
-  toggleHiddenHint.hidden = false;
+  pageControlsHint.textContent = hintText;
+  pageControlsHint.hidden = hintText.length === 0;
 }
 
 function renderBanner(cache: CampaignCache | null): void {
@@ -410,7 +448,7 @@ async function checkActiveTabStatus(): Promise<void> {
     pageStatus = null;
     tabState = "not_twitch";
     setStatus("Not on twitch.tv", "");
-    renderToggleHiddenControl();
+    renderPageControls();
     return;
   }
 
@@ -440,7 +478,7 @@ async function checkActiveTabStatus(): Promise<void> {
     setStatus("On Twitch — reload tab to activate", "warning");
   }
 
-  renderToggleHiddenControl();
+  renderPageControls();
 }
 
 async function handleRefreshClick(): Promise<void> {
@@ -475,9 +513,13 @@ async function handleRefreshClick(): Promise<void> {
   }
 }
 
-async function handleToggleHiddenClick(): Promise<void> {
+async function sendTempFilterToggle(
+  message:
+    | { type: "SET_TEMP_SHOW_HIDDEN"; enabled: boolean }
+    | { type: "SET_TEMP_ONLY_FOLLOWED"; enabled: boolean }
+): Promise<void> {
   if (
-    isTogglingHidden ||
+    isTogglingPageControl ||
     tabState !== "campaigns" ||
     activeTabId === null ||
     !pageStatus
@@ -485,14 +527,14 @@ async function handleToggleHiddenClick(): Promise<void> {
     return;
   }
 
-  isTogglingHidden = true;
-  renderToggleHiddenControl();
+  isTogglingPageControl = true;
+  renderPageControls();
 
   try {
-    const response = (await chrome.tabs.sendMessage(activeTabId, {
-      type: "SET_TEMP_SHOW_HIDDEN",
-      enabled: !pageStatus.tempShowHidden
-    })) as PageStatusResponse | undefined;
+    const response = (await chrome.tabs.sendMessage(
+      activeTabId,
+      message
+    )) as PageStatusResponse | undefined;
 
     if (response?.ok) {
       pageStatus = response;
@@ -507,8 +549,8 @@ async function handleToggleHiddenClick(): Promise<void> {
     tabState = "needs_reload";
     setStatus("On Twitch — reload tab to activate", "warning");
   } finally {
-    isTogglingHidden = false;
-    renderToggleHiddenControl();
+    isTogglingPageControl = false;
+    renderPageControls();
   }
 }
 
@@ -521,7 +563,23 @@ settingsBtn?.addEventListener("click", () => {
 });
 
 toggleHiddenBtn?.addEventListener("click", () => {
-  void handleToggleHiddenClick();
+  if (!pageStatus) {
+    return;
+  }
+  void sendTempFilterToggle({
+    type: "SET_TEMP_SHOW_HIDDEN",
+    enabled: !pageStatus.tempShowHidden
+  });
+});
+
+toggleFollowedBtn?.addEventListener("click", () => {
+  if (!pageStatus) {
+    return;
+  }
+  void sendTempFilterToggle({
+    type: "SET_TEMP_ONLY_FOLLOWED",
+    enabled: !pageStatus.tempOnlyFollowed
+  });
 });
 
 openCampaignsBtn?.addEventListener("click", () => {

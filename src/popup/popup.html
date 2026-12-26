@@ -84,15 +84,26 @@
         <div id="auth-banner" class="banner" role="alert" hidden></div>
 
         <div class="page-controls">
-          <button
-            id="toggle-hidden-btn"
-            class="toggle-hidden-btn"
-            type="button"
-            disabled
-          >
-            Temporarily show hidden (0)
-          </button>
-          <p id="toggle-hidden-hint" class="control-hint" hidden></p>
+          <div class="page-controls-row">
+            <button
+              id="toggle-hidden-btn"
+              class="page-toggle-btn"
+              type="button"
+              disabled
+            >
+              Temporarily show hidden (0)
+            </button>
+            <button
+              id="toggle-followed-btn"
+              class="page-toggle-btn"
+              type="button"
+              title="Hide ignored and neutral rows until the page is refreshed"
+              disabled
+            >
+              Temporarily only show followed
+            </button>
+          </div>
+          <p id="page-controls-hint" class="control-hint" hidden></p>
         </div>
       </section>
 
