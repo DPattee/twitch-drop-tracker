@@ -323,6 +323,9 @@ function getEmptyStateMessage(
   if (cache.authState === "logged_out") {
     return "Log in to Twitch to see active campaigns for followed games.";
   }
+  if (cache.authState === "error") {
+    return "Unable to load active Drops campaigns. Try Refresh again.";
+  }
   return "No active Drops campaigns for your followed games right now.";
 }
 

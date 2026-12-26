@@ -490,7 +490,7 @@ describe("fetchActiveCampaignsAndInventory", () => {
     });
   });
 
-  it("chunks 30 unexpanded active campaigns into Stage 2 batches of 25 and 5 with required headers", async () => {
+  it("chunks 30 unexpanded active campaigns into Stage 2 batches of 25 and 5 with required headers and never queries owner.login", async () => {
     const unexpandedActive = Array.from({ length: 30 }, (_, idx) => ({
       id: `active-${idx}`,
       name: `Campaign ${idx}`,
@@ -498,7 +498,7 @@ describe("fetchActiveCampaignsAndInventory", () => {
       startAt: "2026-12-20T00:00:00.000Z",
       endAt: "2026-12-30T00:00:00.000Z",
       game: { id: `g-${idx}`, name: `Game ${idx}`, slug: `game-${idx}` },
-      owner: { login: `studio_${idx}` }
+      owner: { id: `org-${idx}`, name: `Studio ${idx}` }
     }));
 
     const alreadyExpanded = {
@@ -508,7 +508,7 @@ describe("fetchActiveCampaignsAndInventory", () => {
       startAt: "2026-12-20T00:00:00.000Z",
       endAt: "2026-12-30T00:00:00.000Z",
       game: { id: "g-exp", name: "Expanded Game", slug: "expanded-game" },
-      owner: { login: "expanded_studio" }
+      owner: { id: "org-exp", name: "Expanded Studio" }
     };
 
     const upcomingCampaign = {
@@ -528,6 +528,7 @@ describe("fetchActiveCampaignsAndInventory", () => {
 
       const ops = JSON.parse(String(reqInit.body)) as Array<{
         operationName: string;
+        query: string;
         variables?: { dropID: string; channelLogin: string };
       }>;
 
@@ -537,6 +538,7 @@ describe("fetchActiveCampaignsAndInventory", () => {
             data: {
               currentUser: {
                 id: "u-1",
+                login: "viewer_login",
                 dropCampaigns: [
                   ...unexpandedActive,
                   alreadyExpanded,
@@ -607,6 +609,11 @@ describe("fetchActiveCampaignsAndInventory", () => {
       expect(headers["Client-Id"]).toBe(TWITCH_CLIENT_ID);
       expect(headers["Authorization"]).toBe("OAuth secret-test-token");
       expect(headers["Content-Type"]).toBe("application/json");
+
+      const ops = JSON.parse(String(call.init.body)) as Array<{ query: string }>;
+      for (const op of ops) {
+        expect(op.query).not.toMatch(/owner\s*\{[^}]*\blogin\b/);
+      }
     }
 
     const stage1Ops = JSON.parse(String(calls[0].init.body)) as Array<{
@@ -630,11 +637,11 @@ describe("fetchActiveCampaignsAndInventory", () => {
     expect(batch2Ops).toHaveLength(5);
     expect(batch1Ops[0]).toMatchObject({
       operationName: "DropCampaignDetails",
-      variables: { dropID: "active-0", channelLogin: "studio_0" }
+      variables: { dropID: "active-0", channelLogin: "viewer_login" }
     });
     expect(batch2Ops[4]).toMatchObject({
       operationName: "DropCampaignDetails",
-      variables: { dropID: "active-29", channelLogin: "studio_29" }
+      variables: { dropID: "active-29", channelLogin: "viewer_login" }
     });
 
     expect(campaigns).toHaveLength(32);
@@ -642,5 +649,153 @@ describe("fetchActiveCampaignsAndInventory", () => {
     expect(expanded?.watchDrops[0].isCollected).toBe(true);
     const lastActive = campaigns.find((c) => c.id === "active-29");
     expect(lastActive?.watchDrops).toHaveLength(1);
+  });
+
+  it("skips Stage 2 when ViewerDropsDashboard already includes timeBasedDrops", async () => {
+    const mockFetch = vi.fn<typeof fetch>(async () =>
+      jsonResponse([
+        {
+          data: {
+            currentUser: {
+              id: "u-1",
+              login: "viewer_login",
+              dropCampaigns: [
+                {
+                  id: "dash-expanded",
+                  name: "Dashboard Campaign",
+                  status: "ACTIVE",
+                  startAt: "2026-12-20T00:00:00.000Z",
+                  endAt: "2026-12-30T00:00:00.000Z",
+                  game: { id: "g-1", name: "VALORANT", slug: "valorant" },
+                  owner: { id: "org-1", name: "Riot Games" },
+                  timeBasedDrops: [
+                    {
+                      id: "d-1",
+                      name: "Buddy",
+                      requiredMinutesWatched: 60,
+                      self: { currentMinutesWatched: 15, isClaimed: false }
+                    }
+                  ],
+                  eventBasedDrops: [{ id: "sub-1", name: "Sub Badge" }]
+                }
+              ]
+            }
+          }
+        },
+        {
+          data: {
+            currentUser: {
+              id: "u-1",
+              inventory: {
+                dropCampaignsInProgress: [],
+                gameEventDrops: []
+              }
+            }
+          }
+        }
+      ])
+    );
+
+    const campaigns = await fetchActiveCampaignsAndInventory("tok", mockFetch);
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(campaigns).toHaveLength(1);
+    expect(campaigns[0].watchDrops).toHaveLength(1);
+    expect(campaigns[0].watchDrops[0].currentMinutesWatched).toBe(15);
+    expect(campaigns[0].ignoredSubDropCount).toBe(1);
+  });
+
+  it("preserves Stage 1 + Inventory campaigns on non-auth Stage 2 errors but rethrows logged_out errors", async () => {
+    const stage1Payload = [
+      {
+        data: {
+          currentUser: {
+            id: "u-1",
+            login: "viewer_login",
+            dropCampaigns: [
+              {
+                id: "active-unexpanded",
+                name: "Unexpanded Campaign",
+                status: "ACTIVE",
+                startAt: "2026-12-20T00:00:00.000Z",
+                endAt: "2026-12-30T00:00:00.000Z",
+                game: { id: "g-1", name: "Game One", slug: "game-one" },
+                owner: { id: "org-1", name: "Studio One" }
+              }
+            ]
+          }
+        }
+      },
+      {
+        data: {
+          currentUser: {
+            id: "u-1",
+            inventory: {
+              dropCampaignsInProgress: [
+                {
+                  id: "in-progress",
+                  name: "In Progress Campaign",
+                  status: "ACTIVE",
+                  startAt: "2026-12-20T00:00:00.000Z",
+                  endAt: "2026-12-30T00:00:00.000Z",
+                  game: { id: "g-2", name: "Game Two", slug: "game-two" },
+                  timeBasedDrops: [
+                    {
+                      id: "d-prog",
+                      name: "Skin",
+                      requiredMinutesWatched: 60,
+                      self: { currentMinutesWatched: 30, isClaimed: false }
+                    }
+                  ]
+                }
+              ],
+              gameEventDrops: []
+            }
+          }
+        }
+      }
+    ];
+
+    const integrityFailFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(stage1Payload))
+      .mockResolvedValueOnce(
+        jsonResponse([
+          {
+            errors: [
+              {
+                message: "failed integrity check",
+                extensions: { code: "IntegrityCheckFailed" }
+              }
+            ],
+            data: { user: { dropCampaign: null } }
+          }
+        ])
+      );
+
+    const preserved = await fetchActiveCampaignsAndInventory(
+      "tok",
+      integrityFailFetch
+    );
+    expect(preserved).toHaveLength(2);
+    expect(
+      preserved.find((c) => c.id === "in-progress")?.watchDrops
+    ).toHaveLength(1);
+    expect(
+      preserved.find((c) => c.id === "active-unexpanded")?.gameName
+    ).toBe("Game One");
+
+    const stage2LoggedOutFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(stage1Payload))
+      .mockResolvedValueOnce(
+        jsonResponse([{ errors: [{ message: "unauthenticated" }] }])
+      );
+
+    await expect(
+      fetchActiveCampaignsAndInventory("tok", stage2LoggedOutFetch)
+    ).rejects.toMatchObject({
+      authState: "logged_out"
+    });
   });
 });

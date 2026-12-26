@@ -11,6 +11,7 @@ const VIEWER_DROPS_DASHBOARD_QUERY = `
 query ViewerDropsDashboard {
   currentUser {
     id
+    login
     dropCampaigns {
       id
       name
@@ -25,11 +26,29 @@ query ViewerDropsDashboard {
       }
       owner {
         id
-        login
         name
       }
       self {
         isAccountConnected
+      }
+      timeBasedDrops {
+        id
+        name
+        requiredMinutesWatched
+        benefitEdges {
+          benefit {
+            id
+            name
+          }
+        }
+        self {
+          currentMinutesWatched
+          isClaimed
+        }
+      }
+      eventBasedDrops {
+        id
+        name
       }
     }
   }
@@ -55,7 +74,6 @@ query Inventory {
         }
         owner {
           id
-          login
           name
         }
         self {
@@ -109,7 +127,6 @@ query DropCampaignDetails($dropID: ID!, $channelLogin: String!) {
       }
       owner {
         id
-        login
         name
       }
       self {
@@ -764,8 +781,9 @@ function validateStage1Envelope(
 ): Record<string, unknown> {
   const errorMessages = getGqlErrorMessages(envelope);
   if (!isRecord(envelope.data)) {
+    const joined = errorMessages.join("; ");
     throw new TwitchGqlError(
-      errorMessages[0] ?? `Twitch GQL ${operationLabel} response is missing data.`,
+      joined || `Twitch GQL ${operationLabel} response is missing data.`,
       "error"
     );
   }
@@ -828,20 +846,19 @@ export async function fetchActiveCampaignsAndInventory(
   );
   const inventoryData = validateStage1Envelope(inventoryEnvelope, "Inventory");
 
-  // Stage 2: expand any ACTIVE campaign not already expanded in dropCampaignsInProgress.
+  const dashboardCurrentUser = isRecord(dashboardData.currentUser)
+    ? dashboardData.currentUser
+    : null;
+  const viewerLogin = asNonEmptyString(dashboardCurrentUser?.login) ?? "";
+
+  // Stage 2: expand any ACTIVE campaign not already expanded in Inventory or Dashboard.
   const expandedIds = new Set<string>();
-  const ownerLoginsById = new Map<string, string>();
   const activeCampaignIds = new Set<string>();
 
   for (const campaign of extractInProgressCampaigns(inventoryData)) {
     const id = asNonEmptyString(campaign.id);
     if (!id) {
       continue;
-    }
-    const owner = isRecord(campaign.owner) ? campaign.owner : null;
-    const login = asNonEmptyString(owner?.login);
-    if (login) {
-      ownerLoginsById.set(id, login);
     }
     if (Array.isArray(campaign.timeBasedDrops)) {
       expandedIds.add(id);
@@ -856,10 +873,8 @@ export async function fetchActiveCampaignsAndInventory(
     if (!id) {
       continue;
     }
-    const owner = isRecord(campaign.owner) ? campaign.owner : null;
-    const login = asNonEmptyString(owner?.login);
-    if (login && !ownerLoginsById.has(id)) {
-      ownerLoginsById.set(id, login);
+    if (Array.isArray(campaign.timeBasedDrops)) {
+      expandedIds.add(id);
     }
     if (normalizeCampaignStatus(campaign.status, "EXPIRED") === "ACTIVE") {
       activeCampaignIds.add(id);
@@ -877,22 +892,23 @@ export async function fetchActiveCampaignsAndInventory(
       operationName: "DropCampaignDetails",
       variables: {
         dropID,
-        channelLogin: ownerLoginsById.get(dropID) ?? ""
+        channelLogin: viewerLogin
       },
       query: DROP_CAMPAIGN_DETAILS_QUERY
     }));
 
-    const batchEnvelopes = await executeGqlBatch(operations, token, fetchImpl);
-    for (const envelope of batchEnvelopes) {
-      if (!isRecord(envelope.data)) {
-        const errorMessages = getGqlErrorMessages(envelope);
-        throw new TwitchGqlError(
-          errorMessages[0] ??
-            "Twitch GQL DropCampaignDetails response is missing data.",
-          "error"
-        );
+    try {
+      const batchEnvelopes = await executeGqlBatch(operations, token, fetchImpl);
+      for (const envelope of batchEnvelopes) {
+        if (isRecord(envelope.data)) {
+          detailsResponses.push(envelope);
+        }
       }
-      detailsResponses.push(envelope);
+    } catch (err) {
+      if (err instanceof TwitchGqlError && err.authState === "logged_out") {
+        throw err;
+      }
+      // Preserve Stage 1 + Inventory campaigns if Stage 2 fails (e.g., integrity check).
     }
   }
 
