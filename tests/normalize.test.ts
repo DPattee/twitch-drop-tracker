@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatEndDate,
+  formatEndDateFull,
   formatRelativeTime,
   formatTimeRemaining,
   matchGamePreference,
@@ -135,5 +137,65 @@ describe("formatRelativeTime", () => {
     expect(formatRelativeTime(now - 4 * 60_000, now)).toBe("4m ago");
     expect(formatRelativeTime(now - 2 * 60 * 60_000, now)).toBe("2h ago");
     expect(formatRelativeTime(now - 3 * 24 * 60 * 60_000, now)).toBe("3d ago");
+  });
+});
+
+describe("formatEndDate", () => {
+  const refNow = Date.UTC(2026, 11, 25, 18, 0, 0); // Dec 25, 2026 UTC
+
+  it("returns null for invalid or empty strings", () => {
+    expect(formatEndDate("", refNow)).toBeNull();
+    expect(formatEndDate("not-a-date", refNow)).toBeNull();
+  });
+
+  it("omits the year when end date is in the same calendar year", () => {
+    expect(
+      formatEndDate("2026-12-28T23:59:00.000Z", refNow, {
+        locale: "en-US",
+        timeZone: "UTC"
+      })
+    ).toBe("Dec 28");
+  });
+
+  it("includes the year when end date falls in a different calendar year", () => {
+    expect(
+      formatEndDate("2027-01-05T23:59:00.000Z", refNow, {
+        locale: "en-US",
+        timeZone: "UTC"
+      })
+    ).toBe("Jan 5, 2027");
+  });
+
+  it("compares years in the provided time zone", () => {
+    // 2027-01-01T02:00:00Z is still Dec 31, 2026 6:00 PM in America/Los_Angeles
+    expect(
+      formatEndDate("2027-01-01T02:00:00.000Z", refNow, {
+        locale: "en-US",
+        timeZone: "America/Los_Angeles"
+      })
+    ).toBe("Dec 31");
+    expect(
+      formatEndDate("2027-01-01T02:00:00.000Z", refNow, {
+        locale: "en-US",
+        timeZone: "UTC"
+      })
+    ).toBe("Jan 1, 2027");
+  });
+});
+
+describe("formatEndDateFull", () => {
+  it("returns null for invalid or empty strings", () => {
+    expect(formatEndDateFull("")).toBeNull();
+    expect(formatEndDateFull("invalid")).toBeNull();
+  });
+
+  it("formats a valid timestamp with date, year, and time", () => {
+    const formatted = formatEndDateFull("2026-12-28T23:59:00.000Z", {
+      locale: "en-US",
+      timeZone: "UTC"
+    });
+    expect(formatted).toContain("Dec 28, 2026");
+    expect(formatted).toContain("11:59");
+    expect(formatted).toContain("PM");
   });
 });

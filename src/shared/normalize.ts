@@ -122,3 +122,61 @@ export function formatRelativeTime(
   const days = Math.floor(diffMs / DAY_MS);
   return `${days}d ago`;
 }
+
+/**
+ * Formats an ISO campaign end timestamp for compact popup display
+ * (e.g. "Dec 28", or "Jan 5, 2027" when in a different calendar year).
+ */
+export function formatEndDate(
+  endAt: string,
+  nowMs: number = Date.now(),
+  options?: { locale?: string; timeZone?: string }
+): string | null {
+  const ts = Date.parse(endAt);
+  if (!Number.isFinite(ts)) {
+    return null;
+  }
+
+  const yearFormatter = new Intl.DateTimeFormat(options?.locale, {
+    year: "numeric",
+    timeZone: options?.timeZone
+  });
+  const endYear = yearFormatter.format(new Date(ts));
+  const nowYear = yearFormatter.format(new Date(nowMs));
+
+  const formatOptions: Intl.DateTimeFormatOptions =
+    endYear === nowYear
+      ? { month: "short", day: "numeric", timeZone: options?.timeZone }
+      : {
+          month: "short",
+          day: "numeric",
+          year: "numeric",
+          timeZone: options?.timeZone
+        };
+
+  return new Intl.DateTimeFormat(options?.locale, formatOptions).format(
+    new Date(ts)
+  );
+}
+
+/**
+ * Formats an ISO campaign end timestamp with full date and time for tooltips.
+ */
+export function formatEndDateFull(
+  endAt: string,
+  options?: { locale?: string; timeZone?: string }
+): string | null {
+  const ts = Date.parse(endAt);
+  if (!Number.isFinite(ts)) {
+    return null;
+  }
+
+  return new Intl.DateTimeFormat(options?.locale, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: options?.timeZone
+  }).format(new Date(ts));
+}

@@ -7,6 +7,8 @@ import type {
   RefreshCampaignsResponse
 } from "../shared/messages";
 import {
+  formatEndDate,
+  formatEndDateFull,
   formatRelativeTime,
   formatTimeRemaining,
   matchGamePreference
@@ -303,7 +305,25 @@ function createCampaignCard(
     }
   });
 
-  card.append(main, watchBtn);
+  const aside = document.createElement("div");
+  aside.className = "campaign-card-aside";
+
+  const endDate = formatEndDate(item.campaign.endAt);
+  if (endDate) {
+    const endDateEl = document.createElement("span");
+    endDateEl.className = "campaign-end-date";
+    if (!item.shouldDim && (item.shouldGlowExpiring || item.isEndingSoon)) {
+      endDateEl.classList.add("is-urgent");
+    }
+    endDateEl.textContent = `Ends ${endDate}`;
+    const fullEndDate = formatEndDateFull(item.campaign.endAt);
+    endDateEl.title = fullEndDate ? `Ends ${fullEndDate}` : `Ends ${endDate}`;
+    aside.appendChild(endDateEl);
+  }
+
+  aside.appendChild(watchBtn);
+
+  card.append(main, aside);
   return card;
 }
 
