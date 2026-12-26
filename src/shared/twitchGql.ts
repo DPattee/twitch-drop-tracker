@@ -695,12 +695,17 @@ export function parseGqlResponses(
 
 /**
  * Reads Twitch's `auth-token` cookie for authenticated GQL calls.
+ * With `"incognito": "split"`, regular and incognito service workers query their
+ * respective profile cookie stores; an explicit `storeId` may also be passed.
  * Never log, persist, or forward this value outside the GQL Authorization header.
  */
-export async function getTwitchAuthToken(): Promise<string | null> {
+export async function getTwitchAuthToken(
+  storeId?: string
+): Promise<string | null> {
   const cookie = await chrome.cookies.get({
     url: "https://www.twitch.tv",
-    name: "auth-token"
+    name: "auth-token",
+    ...(storeId ? { storeId } : {})
   });
   const value = cookie?.value?.trim();
   return value ? value : null;

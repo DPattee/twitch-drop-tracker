@@ -9,7 +9,27 @@ export const SETTINGS_KEY = "tdt_settings";
 export const GAMES_META_KEY = "tdt_games_meta";
 export const GAMES_SHARD_PREFIX = "tdt_games_";
 export const CAMPAIGN_CACHE_KEY = "tdt_campaign_cache";
+export const CAMPAIGN_CACHE_INCOGNITO_KEY = "tdt_campaign_cache_incognito";
 export const NOTIFIED_CAMPAIGNS_KEY = "tdt_notified_campaigns";
+export const NOTIFIED_CAMPAIGNS_INCOGNITO_KEY = "tdt_notified_campaigns_incognito";
+
+export function isIncognitoContext(): boolean {
+  return Boolean(
+    typeof chrome !== "undefined" &&
+      chrome.extension &&
+      chrome.extension.inIncognitoContext
+  );
+}
+
+export function getCampaignCacheKey(): string {
+  return isIncognitoContext() ? CAMPAIGN_CACHE_INCOGNITO_KEY : CAMPAIGN_CACHE_KEY;
+}
+
+export function getNotifiedCampaignsKey(): string {
+  return isIncognitoContext()
+    ? NOTIFIED_CAMPAIGNS_INCOGNITO_KEY
+    : NOTIFIED_CAMPAIGNS_KEY;
+}
 
 export const LEGACY_SETTINGS_KEYS = [
   "enableFiltering",
@@ -541,6 +561,9 @@ async function writeGamePreferencesUnlocked(
       `Synced storage quota exceeded (${totalBytes} / ${MAX_SYNC_TOTAL_BYTES} bytes). Remove unused games before saving.`
     );
   }
+  for (let i = shards.length; i < prevShardCount; i += 1) {
+    payload[shardKey(i)] = [];
+  }
 
   await chrome.storage.sync.set(payload);
 
@@ -830,8 +853,9 @@ export async function patchExistingGamePreferences(
 }
 
 export async function getCampaignCache(): Promise<CampaignCache | null> {
-  const stored = await chrome.storage.local.get(CAMPAIGN_CACHE_KEY);
-  const cache = stored[CAMPAIGN_CACHE_KEY];
+  const key = getCampaignCacheKey();
+  const stored = await chrome.storage.local.get(key);
+  const cache = stored[key];
   if (!cache || typeof cache !== "object") {
     return null;
   }
@@ -839,18 +863,20 @@ export async function getCampaignCache(): Promise<CampaignCache | null> {
 }
 
 export async function saveCampaignCache(cache: CampaignCache): Promise<void> {
-  await chrome.storage.local.set({ [CAMPAIGN_CACHE_KEY]: cache });
+  await chrome.storage.local.set({ [getCampaignCacheKey()]: cache });
 }
 
-function pruneNotifiedMap(
+export function pruneNotifiedMap(
   raw: unknown,
-  nowMs: number
+  nowMs: number,
+  activeCampaignIds?: Iterable<string>
 ): Record<string, number> {
   const pruned: Record<string, number> = {};
   if (!raw || typeof raw !== "object") {
     return pruned;
   }
 
+  const activeSet = activeCampaignIds ? new Set(activeCampaignIds) : null;
   const cutoff = nowMs - NOTIFIED_TTL_MS;
   for (const [campaignId, notifiedAt] of Object.entries(
     raw as Record<string, unknown>
@@ -858,7 +884,7 @@ function pruneNotifiedMap(
     if (
       typeof notifiedAt === "number" &&
       Number.isFinite(notifiedAt) &&
-      notifiedAt >= cutoff
+      (notifiedAt >= cutoff || Boolean(activeSet?.has(campaignId)))
     ) {
       pruned[campaignId] = notifiedAt;
     }
@@ -867,23 +893,27 @@ function pruneNotifiedMap(
 }
 
 export async function getNotifiedCampaignIds(
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  activeCampaignIds?: Iterable<string>
 ): Promise<Record<string, number>> {
-  const stored = await chrome.storage.local.get(NOTIFIED_CAMPAIGNS_KEY);
-  return pruneNotifiedMap(stored[NOTIFIED_CAMPAIGNS_KEY], nowMs);
+  const key = getNotifiedCampaignsKey();
+  const stored = await chrome.storage.local.get(key);
+  return pruneNotifiedMap(stored[key], nowMs, activeCampaignIds);
 }
 
 export async function markCampaignsNotified(
   ids: string[],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  activeCampaignIds?: Iterable<string>
 ): Promise<Record<string, number>> {
-  const current = await getNotifiedCampaignIds(nowMs);
+  const key = getNotifiedCampaignsKey();
+  const current = await getNotifiedCampaignIds(nowMs, activeCampaignIds);
   for (const id of ids) {
     if (id) {
       current[id] = nowMs;
     }
   }
-  await chrome.storage.local.set({ [NOTIFIED_CAMPAIGNS_KEY]: current });
+  await chrome.storage.local.set({ [key]: current });
   return current;
 }
 

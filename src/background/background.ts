@@ -1,17 +1,20 @@
 import {
+  ENDING_SOON_MS,
   evaluateAllCampaigns,
+  evaluateCampaign,
   getBadgeSummary
 } from "../shared/campaignEvaluator";
 import type { RuntimeRequest } from "../shared/messages";
 import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
 import {
-  CAMPAIGN_CACHE_KEY,
   GAMES_META_KEY,
   GAMES_SHARD_PREFIX,
   SETTINGS_KEY,
   getCampaignCache,
+  getCampaignCacheKey,
   getGamePreferences,
   getNotifiedCampaignIds,
+  getNotifiedCampaignsKey,
   getSettings,
   markCampaignsNotified,
   migrateLegacySettings,
@@ -34,26 +37,104 @@ import type {
 } from "../shared/types";
 
 const SCAN_ALARM_NAME = "tdt-periodic-scan";
+export const BADGE_REFRESH_ALARM_NAME = "tdt-badge-refresh";
 const DROPS_CAMPAIGNS_URL = "https://www.twitch.tv/drops/campaigns";
 const DROPS_CAMPAIGNS_PATTERN = "https://www.twitch.tv/drops/campaigns*";
 const BADGE_COLOR_EXPIRING = "#ffb300";
 const BADGE_COLOR_DEFAULT = "#9147ff";
+export const MAX_NOTIFICATIONS_PER_SCAN = 3;
 
 let inFlightScan: Promise<CampaignCache> | null = null;
 let scanGeneration = 0;
 let badgeUpdateSeq = 0;
 let latestInvalidation: { generation: number; cache: CampaignCache } | null =
   null;
+const knownShards = new Map<string, GamePreference[]>();
 
-async function configureAlarm(scanIntervalMinutes: number): Promise<void> {
+export async function configureAlarm(scanIntervalMinutes: number): Promise<void> {
   if (!Number.isFinite(scanIntervalMinutes) || scanIntervalMinutes <= 0) {
     await chrome.alarms.clear(SCAN_ALARM_NAME);
+    return;
+  }
+
+  const existing =
+    typeof chrome.alarms.get === "function"
+      ? await chrome.alarms.get(SCAN_ALARM_NAME)
+      : undefined;
+  if (existing && existing.periodInMinutes === scanIntervalMinutes) {
     return;
   }
 
   await chrome.alarms.create(SCAN_ALARM_NAME, {
     periodInMinutes: scanIntervalMinutes
   });
+}
+
+export function computeNextBadgeTransitionMs(
+  campaigns: CampaignSnapshot[],
+  prefs: Record<string, GamePreference>,
+  nowMs: number = Date.now()
+): number | null {
+  let earliestMs: number | null = null;
+
+  const consider = (ts: number): void => {
+    if (earliestMs === null || ts < earliestMs) {
+      earliestMs = ts;
+    }
+  };
+
+  for (const campaign of campaigns) {
+    if (campaign.status !== "ACTIVE") {
+      continue;
+    }
+
+    const evaluated = evaluateCampaign(campaign, prefs, nowMs);
+    if (evaluated.preference !== "followed") {
+      continue;
+    }
+
+    const endAtMs = Date.parse(campaign.endAt);
+    if (!Number.isFinite(endAtMs) || endAtMs <= nowMs) {
+      continue;
+    }
+
+    consider(endAtMs);
+
+    if (evaluated.hasUncollected) {
+      const expiringAtMs = endAtMs - ENDING_SOON_MS;
+      if (expiringAtMs > nowMs) {
+        consider(expiringAtMs);
+      }
+    }
+  }
+
+  return earliestMs !== null ? earliestMs + 50 : null;
+}
+
+async function scheduleNextBadgeRefreshAlarm(
+  campaigns: CampaignSnapshot[],
+  prefs: Record<string, GamePreference>,
+  nowMs: number = Date.now()
+): Promise<void> {
+  const nextWhen = computeNextBadgeTransitionMs(campaigns, prefs, nowMs);
+  if (nextWhen === null) {
+    await chrome.alarms.clear(BADGE_REFRESH_ALARM_NAME);
+    return;
+  }
+
+  const existing =
+    typeof chrome.alarms.get === "function"
+      ? await chrome.alarms.get(BADGE_REFRESH_ALARM_NAME)
+      : undefined;
+  if (
+    existing &&
+    typeof existing.scheduledTime === "number" &&
+    Math.abs(existing.scheduledTime - nextWhen) <= 1000
+  ) {
+    return;
+  }
+
+  await chrome.alarms.create(BADGE_REFRESH_ALARM_NAME, { when: nextWhen });
 }
 
 async function updateBadgeFromState(
@@ -72,7 +153,8 @@ async function updateBadgeFromState(
     return;
   }
 
-  const evaluated = evaluateAllCampaigns(resolvedCampaigns, resolvedPrefs);
+  const nowMs = Date.now();
+  const evaluated = evaluateAllCampaigns(resolvedCampaigns, resolvedPrefs, nowMs);
   const summary = getBadgeSummary(evaluated);
 
   await Promise.all([
@@ -81,7 +163,8 @@ async function updateBadgeFromState(
     }),
     chrome.action.setBadgeBackgroundColor({
       color: summary.hasExpiring ? BADGE_COLOR_EXPIRING : BADGE_COLOR_DEFAULT
-    })
+    }),
+    scheduleNextBadgeRefreshAlarm(resolvedCampaigns, resolvedPrefs, nowMs)
   ]);
 }
 
@@ -151,13 +234,20 @@ async function backfillGameMetadata(
 
 async function notifyNewActiveCampaigns(
   evaluated: EvaluatedCampaign[],
-  settings: ExtensionSettings
+  settings: ExtensionSettings,
+  allCampaigns?: CampaignSnapshot[]
 ): Promise<void> {
   if (!settings.enableNotifications) {
     return;
   }
 
-  const notified = await getNotifiedCampaignIds();
+  const nowMs = Date.now();
+  const campaignSource = allCampaigns ?? evaluated.map((item) => item.campaign);
+  const activeIds = campaignSource
+    .filter((campaign) => campaign.status === "ACTIVE")
+    .map((campaign) => campaign.id);
+
+  const notified = await getNotifiedCampaignIds(nowMs, activeIds);
   const newlyDiscovered = evaluated.filter(
     (item) =>
       item.preference === "followed" &&
@@ -171,28 +261,81 @@ async function notifyNewActiveCampaigns(
   }
 
   const notifiedIds: string[] = [];
-  for (const item of newlyDiscovered) {
-    const remaining = item.totalWatchDrops - item.collectedWatchDrops;
-    const dropLabel = remaining === 1 ? "drop" : "drops";
-    const message = item.campaign.name
-      ? `${item.campaign.name} — ${remaining} watch ${dropLabel} available`
-      : `${remaining} watch ${dropLabel} available`;
+
+  if (newlyDiscovered.length <= MAX_NOTIFICATIONS_PER_SCAN) {
+    for (const item of newlyDiscovered) {
+      const remaining = item.totalWatchDrops - item.collectedWatchDrops;
+      const dropLabel = remaining === 1 ? "drop" : "drops";
+      const message = item.campaign.name
+        ? `${item.campaign.name} — ${remaining} watch ${dropLabel} available`
+        : `${remaining} watch ${dropLabel} available`;
+
+      try {
+        await chrome.notifications.create(item.campaign.id, {
+          type: "basic",
+          iconUrl: "icons/icon128.png",
+          title: `Active Twitch Drop: ${item.campaign.gameName}`,
+          message
+        });
+        notifiedIds.push(item.campaign.id);
+      } catch {
+        // Ignore notification delivery errors without marking unshown IDs as notified.
+      }
+    }
+  } else {
+    const individualLimit = Math.max(0, MAX_NOTIFICATIONS_PER_SCAN - 1);
+    const individualItems = newlyDiscovered.slice(0, individualLimit);
+    const remainingItems = newlyDiscovered.slice(individualLimit);
+
+    for (const item of individualItems) {
+      const remaining = item.totalWatchDrops - item.collectedWatchDrops;
+      const dropLabel = remaining === 1 ? "drop" : "drops";
+      const message = item.campaign.name
+        ? `${item.campaign.name} — ${remaining} watch ${dropLabel} available`
+        : `${remaining} watch ${dropLabel} available`;
+
+      try {
+        await chrome.notifications.create(item.campaign.id, {
+          type: "basic",
+          iconUrl: "icons/icon128.png",
+          title: `Active Twitch Drop: ${item.campaign.gameName}`,
+          message
+        });
+        notifiedIds.push(item.campaign.id);
+      } catch {
+        // Ignore notification delivery errors without marking unshown IDs as notified.
+      }
+    }
+
+    const gameNames = Array.from(
+      new Set(
+        remainingItems
+          .map((item) => item.campaign.gameName)
+          .filter((name) => Boolean(name))
+      )
+    );
+    const summaryMessage =
+      gameNames.length > 0
+        ? gameNames.join(", ")
+        : "Open Drops Campaigns to view all active drops.";
 
     try {
-      await chrome.notifications.create(item.campaign.id, {
+      await chrome.notifications.create(`tdt-batch-${nowMs}`, {
         type: "basic",
         iconUrl: "icons/icon128.png",
-        title: `Active Twitch Drop: ${item.campaign.gameName}`,
-        message
+        title: `${remainingItems.length} more active Twitch Drops`,
+        message: summaryMessage
       });
-      notifiedIds.push(item.campaign.id);
+      for (const item of remainingItems) {
+        notifiedIds.push(item.campaign.id);
+      }
     } catch {
       // Ignore notification delivery errors without marking unshown IDs as notified.
     }
   }
 
   if (notifiedIds.length > 0) {
-    await markCampaignsNotified(notifiedIds);
+    await markCampaignsNotified(notifiedIds, nowMs, activeIds);
   }
 }
 
@@ -354,11 +497,10 @@ async function executeCampaignScan(_trigger: "manual" | "alarm"): Promise<Campai
       return (await getCampaignCache()) ?? cache;
     }
 
-    await notifyNewActiveCampaigns(evaluated, settings);
+    await notifyNewActiveCampaigns(evaluated, settings, result.campaigns);
     if (generation !== scanGeneration) {
       return (await getCampaignCache()) ?? cache;
     }
-
     await notifyOpenCampaignsTabs(cache.fetchedAt);
     return cache;
   } catch (err) {
@@ -437,11 +579,23 @@ async function initializeServiceWorker(): Promise<void> {
   await updateBadgeFromState();
 }
 
-async function handleNotificationClick(notificationId: string): Promise<void> {
-  const cache = await getCampaignCache();
-  const campaign = cache?.campaigns.find((item) => item.id === notificationId);
-  if (campaign) {
-    await focusOrOpenCampaigns(campaign.gameKey, campaign.id);
+export async function handleNotificationClick(
+  notificationId: string
+): Promise<void> {
+  try {
+    const cache = await getCampaignCache();
+    const campaign = cache?.campaigns.find((item) => item.id === notificationId);
+    if (campaign) {
+      await focusOrOpenCampaigns(campaign.gameKey, campaign.id);
+    } else {
+      await focusOrOpenCampaigns();
+    }
+  } finally {
+    try {
+      await chrome.notifications.clear(notificationId);
+    } catch {
+      // Ignore notification clear errors.
+    }
   }
 }
 
@@ -526,6 +680,8 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === SCAN_ALARM_NAME) {
     void runCampaignScan("alarm");
+  } else if (alarm.name === BADGE_REFRESH_ALARM_NAME) {
+    void updateBadgeFromState();
   }
 });
 
@@ -586,24 +742,213 @@ chrome.runtime.onMessage.addListener(
   }
 );
 
+async function seedActiveCachedCampaigns(): Promise<void> {
+  const cache = await getCampaignCache();
+  if (!cache || cache.campaigns.length === 0) {
+    return;
+  }
+
+  const activeIds = cache.campaigns
+    .filter((campaign) => campaign.status === "ACTIVE")
+    .map((campaign) => campaign.id);
+
+  if (activeIds.length === 0) {
+    return;
+  }
+
+  await markCampaignsNotified(activeIds, Date.now(), activeIds);
+}
+
+function addEntriesToUnion(
+  union: Record<string, GamePreference>,
+  entries: unknown
+): void {
+  if (!Array.isArray(entries)) {
+    return;
+  }
+  for (const entry of entries) {
+    if (
+      entry &&
+      typeof entry === "object" &&
+      typeof (entry as GamePreference).key === "string" &&
+      (entry as GamePreference).key.length > 0
+    ) {
+      const pref = entry as GamePreference;
+      union[pref.key] = pref;
+    }
+  }
+}
+
+function collectShardUnion(
+  changes: Record<string, chrome.storage.StorageChange>,
+  shardKeys: string[],
+  which: "oldValue" | "newValue"
+): Record<string, GamePreference> {
+  const union: Record<string, GamePreference> = {};
+  for (const shardKey of shardKeys) {
+    addEntriesToUnion(union, changes[shardKey]?.[which]);
+  }
+  return union;
+}
+
+function findNewlyFollowedPrefs(
+  oldUnion: Record<string, GamePreference>,
+  newUnion: Record<string, GamePreference>
+): Record<string, GamePreference> {
+  const oldEntries = Object.values(oldUnion);
+  const newlyFollowed: Record<string, GamePreference> = {};
+
+  for (const entry of Object.values(newUnion)) {
+    if (entry.status !== "followed") {
+      continue;
+    }
+    const previous =
+      oldUnion[entry.key] ??
+      (entry.twitchGameId
+        ? oldEntries.find((old) => old.twitchGameId === entry.twitchGameId)
+        : undefined);
+    if (previous?.status !== "followed") {
+      newlyFollowed[entry.key] = entry;
+    }
+  }
+
+  return newlyFollowed;
+}
+
+async function seedNewlyFollowedGames(
+  oldUnion: Record<string, GamePreference>,
+  newUnion: Record<string, GamePreference>,
+  missingShardKeys: string[]
+): Promise<void> {
+  let newlyFollowed = findNewlyFollowedPrefs(oldUnion, newUnion);
+  if (Object.keys(newlyFollowed).length === 0) {
+    return;
+  }
+
+  if (missingShardKeys.length > 0) {
+    const extraShards = await chrome.storage.sync.get(missingShardKeys);
+    for (const shardKey of missingShardKeys) {
+      addEntriesToUnion(oldUnion, extraShards[shardKey]);
+    }
+    newlyFollowed = findNewlyFollowedPrefs(oldUnion, newUnion);
+    if (Object.keys(newlyFollowed).length === 0) {
+      return;
+    }
+  }
+
+  const cache = await getCampaignCache();
+  if (!cache || cache.campaigns.length === 0) {
+    return;
+  }
+
+  const activeIds: string[] = [];
+  const matchingActiveIds: string[] = [];
+  for (const campaign of cache.campaigns) {
+    if (campaign.status !== "ACTIVE") {
+      continue;
+    }
+    activeIds.push(campaign.id);
+    if (
+      matchGamePreference(
+        { id: campaign.gameId, name: campaign.gameName },
+        newlyFollowed
+      )
+    ) {
+      matchingActiveIds.push(campaign.id);
+    }
+  }
+
+  if (matchingActiveIds.length > 0) {
+    await markCampaignsNotified(matchingActiveIds, Date.now(), activeIds);
+  }
+}
+
 onStorageChanged((changes, areaName) => {
   if (areaName === "sync") {
     if (SETTINGS_KEY in changes) {
+      const settingsChange = changes[SETTINGS_KEY];
+      const oldSettings = settingsChange.oldValue as
+        | Partial<ExtensionSettings>
+        | undefined;
+      const newSettings = settingsChange.newValue as
+        | Partial<ExtensionSettings>
+        | undefined;
+
       void getSettings().then((settings) =>
         configureAlarm(settings.scanIntervalMinutes)
       );
+
+      if (
+        oldSettings?.enableNotifications !== true &&
+        newSettings?.enableNotifications === true
+      ) {
+        void seedActiveCachedCampaigns();
+      }
     }
 
+    const changedShardKeys = Object.keys(changes).filter((key) =>
+      key.startsWith(GAMES_SHARD_PREFIX)
+    );
     const prefsChanged =
-      GAMES_META_KEY in changes ||
-      Object.keys(changes).some((key) => key.startsWith(GAMES_SHARD_PREFIX));
+      GAMES_META_KEY in changes || changedShardKeys.length > 0;
+
+    if (changedShardKeys.length > 0) {
+      const oldUnion = collectShardUnion(changes, changedShardKeys, "oldValue");
+      for (const [shardKey, entries] of knownShards.entries()) {
+        if (!(shardKey in changes)) {
+          addEntriesToUnion(oldUnion, entries);
+        }
+      }
+
+      const newUnion = collectShardUnion(changes, changedShardKeys, "newValue");
+
+      const oldMeta = changes[GAMES_META_KEY]?.oldValue as
+        | { shardCount?: unknown }
+        | undefined;
+      const newMeta = changes[GAMES_META_KEY]?.newValue as
+        | { shardCount?: unknown }
+        | undefined;
+      const oldShardCount =
+        typeof oldMeta?.shardCount === "number" && oldMeta.shardCount > 0
+          ? oldMeta.shardCount
+          : 0;
+      const newShardCount =
+        typeof newMeta?.shardCount === "number" && newMeta.shardCount > 0
+          ? newMeta.shardCount
+          : 0;
+      const maxShardCount = Math.max(oldShardCount, newShardCount);
+
+      const missingShardKeys: string[] = [];
+      for (let i = 0; i < maxShardCount; i += 1) {
+        const shardKey = `${GAMES_SHARD_PREFIX}${i}`;
+        if (!(shardKey in changes) && !knownShards.has(shardKey)) {
+          missingShardKeys.push(shardKey);
+        }
+      }
+
+      for (const shardKey of changedShardKeys) {
+        const nextVal = changes[shardKey]?.newValue;
+        if (Array.isArray(nextVal)) {
+          knownShards.set(shardKey, nextVal as GamePreference[]);
+        } else {
+          knownShards.delete(shardKey);
+        }
+      }
+
+      void seedNewlyFollowedGames(oldUnion, newUnion, missingShardKeys);
+    }
     if (prefsChanged) {
       void updateBadgeFromState();
     }
     return;
   }
 
-  if (areaName === "local" && CAMPAIGN_CACHE_KEY in changes) {
-    void updateBadgeFromState();
+  if (areaName === "local") {
+    if (getCampaignCacheKey() in changes) {
+      void updateBadgeFromState();
+    }
+    if (getNotifiedCampaignsKey() in changes) {
+      // Explicitly tracked via partitioned key; no badge update needed.
+    }
   }
 });

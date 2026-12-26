@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  CAMPAIGN_CACHE_INCOGNITO_KEY,
   CAMPAIGN_CACHE_KEY,
   DEFAULT_SETTINGS,
   GAMES_META_KEY,
@@ -9,15 +10,19 @@ import {
   MAX_METADATA_FIELD_LENGTH,
   MAX_SHARD_BYTES,
   MAX_SYNC_TOTAL_BYTES,
+  NOTIFIED_CAMPAIGNS_INCOGNITO_KEY,
   NOTIFIED_CAMPAIGNS_KEY,
   NOTIFIED_TTL_MS,
   SETTINGS_KEY,
   SyncQuotaError,
   formatStorageErrorMessage,
   getCampaignCache,
+  getCampaignCacheKey,
   getGamePreferences,
   getNotifiedCampaignIds,
+  getNotifiedCampaignsKey,
   getSettings,
+  isIncognitoContext,
   markCampaignsNotified,
   mergeGamePreferences,
   migrateLegacySettings,
@@ -658,6 +663,92 @@ describe("chrome.storage wrapper", () => {
     });
     expect(localArea._raw.has(NOTIFIED_CAMPAIGNS_KEY)).toBe(true);
     expect(syncArea._raw.has(NOTIFIED_CAMPAIGNS_KEY)).toBe(false);
+  });
+
+  it("retains >30-day notified entries present in activeCampaignIds while pruning inactive expired entries", async () => {
+    const baseNow = 1_700_000_000_000;
+    const laterNow = baseNow + NOTIFIED_TTL_MS + 1000;
+    const freshTimestamp = laterNow - 500;
+
+    localArea._raw.set(NOTIFIED_CAMPAIGNS_KEY, {
+      "long-active": baseNow,
+      "ended-old": baseNow,
+      "fresh-campaign": freshTimestamp
+    });
+
+    const retained = await getNotifiedCampaignIds(laterNow, ["long-active"]);
+    expect(retained).toEqual({
+      "long-active": baseNow,
+      "fresh-campaign": freshTimestamp
+    });
+
+    const updated = await markCampaignsNotified(
+      ["new-campaign"],
+      laterNow,
+      ["long-active"]
+    );
+    expect(updated).toEqual({
+      "long-active": baseNow,
+      "fresh-campaign": freshTimestamp,
+      "new-campaign": laterNow
+    });
+    expect(localArea._raw.get(NOTIFIED_CAMPAIGNS_KEY)).toEqual(updated);
+  });
+
+  it("isolates campaign cache and notified IDs under incognito keys when inIncognitoContext is true", async () => {
+    const regularCache: CampaignCache = {
+      fetchedAt: 1_700_000_000_000,
+      source: "gql",
+      authState: "authenticated",
+      campaigns: []
+    };
+    const incognitoCache: CampaignCache = {
+      fetchedAt: 1_700_000_100_000,
+      source: "gql",
+      authState: "logged_out",
+      errorMessage: "Not logged in to Twitch.",
+      campaigns: []
+    };
+
+    localArea._raw.set(CAMPAIGN_CACHE_KEY, regularCache);
+    localArea._raw.set(NOTIFIED_CAMPAIGNS_KEY, { "regular-camp": 1_700_000_000_000 });
+
+    vi.stubGlobal("chrome", {
+      extension: { inIncognitoContext: true },
+      storage: {
+        sync: syncArea,
+        local: localArea,
+        onChanged: {
+          addListener: vi.fn((cb: ChangeListener) => listeners.add(cb)),
+          removeListener: vi.fn((cb: ChangeListener) => listeners.delete(cb))
+        }
+      }
+    });
+
+    expect(isIncognitoContext()).toBe(true);
+    expect(getCampaignCacheKey()).toBe(CAMPAIGN_CACHE_INCOGNITO_KEY);
+    expect(getNotifiedCampaignsKey()).toBe(NOTIFIED_CAMPAIGNS_INCOGNITO_KEY);
+
+    // Does not read regular cache
+    expect(await getCampaignCache()).toBeNull();
+    expect(await getNotifiedCampaignIds(1_700_000_100_000)).toEqual({});
+
+    // Writes strictly to incognito keys and leaves regular keys untouched
+    await saveCampaignCache(incognitoCache);
+    await markCampaignsNotified(["incog-camp"], 1_700_000_100_000);
+
+    expect(await getCampaignCache()).toEqual(incognitoCache);
+    expect(await getNotifiedCampaignIds(1_700_000_100_000)).toEqual({
+      "incog-camp": 1_700_000_100_000
+    });
+    expect(localArea._raw.get(CAMPAIGN_CACHE_KEY)).toEqual(regularCache);
+    expect(localArea._raw.get(CAMPAIGN_CACHE_INCOGNITO_KEY)).toEqual(incognitoCache);
+    expect(localArea._raw.get(NOTIFIED_CAMPAIGNS_KEY)).toEqual({
+      "regular-camp": 1_700_000_000_000
+    });
+    expect(localArea._raw.get(NOTIFIED_CAMPAIGNS_INCOGNITO_KEY)).toEqual({
+      "incog-camp": 1_700_000_100_000
+    });
   });
 
   it("subscribes and unsubscribes via onStorageChanged", async () => {

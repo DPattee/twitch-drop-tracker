@@ -1,12 +1,12 @@
 import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
 import {
-  CAMPAIGN_CACHE_KEY,
   GAMES_META_KEY,
   GAMES_SHARD_PREFIX,
   SETTINGS_KEY,
   dedupePreferencesByTwitchGameId,
   formatStorageErrorMessage,
   getCampaignCache,
+  getCampaignCacheKey,
   getGamePreferences,
   getSettings,
   mergeGamePreferences,
@@ -875,7 +875,7 @@ function wireEvents(): void {
           renderGameLists();
         });
       }
-    } else if (areaName === "local" && CAMPAIGN_CACHE_KEY in changes) {
+    } else if (areaName === "local" && getCampaignCacheKey() in changes) {
       void getCampaignCache().then((next) => {
         campaignCache = next;
         renderGameLists();
