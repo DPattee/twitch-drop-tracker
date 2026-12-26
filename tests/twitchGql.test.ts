@@ -5,6 +5,7 @@ import {
   TWITCH_GQL_ENDPOINT,
   TwitchGqlError,
   fetchActiveCampaignsAndInventory,
+  fetchCampaignsWithDiagnostics,
   parseGqlResponses
 } from "../src/shared/twitchGql";
 
@@ -448,19 +449,23 @@ describe("fetchActiveCampaignsAndInventory", () => {
       .fn<typeof fetch>()
       .mockResolvedValue(new Response("boom", { status: 500 }));
     await expect(
-      fetchActiveCampaignsAndInventory("tok", serverErrFetch)
+      fetchActiveCampaignsAndInventory("tok", serverErrFetch, {
+        retryDelayMs: 0
+      })
     ).rejects.toMatchObject({
       authState: "error"
     });
+    expect(serverErrFetch).toHaveBeenCalledTimes(3);
 
     const netErrFetch = vi
       .fn<typeof fetch>()
       .mockRejectedValue(new TypeError("Failed to fetch"));
     await expect(
-      fetchActiveCampaignsAndInventory("tok", netErrFetch)
+      fetchActiveCampaignsAndInventory("tok", netErrFetch, { retryDelayMs: 0 })
     ).rejects.toMatchObject({
       authState: "error"
     });
+    expect(netErrFetch).toHaveBeenCalledTimes(3);
   });
 
   it("classifies invalid JSON and malformed response shapes as error", async () => {
@@ -797,5 +802,317 @@ describe("fetchActiveCampaignsAndInventory", () => {
     ).rejects.toMatchObject({
       authState: "logged_out"
     });
+  });
+
+  it("aborts hanging requests with AbortController timeout, performs bounded retries, and throws TwitchGqlError", async () => {
+    const abortedSignals: boolean[] = [];
+    const hangingFetch = vi.fn<typeof fetch>(
+      (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error("Missing AbortSignal"));
+            return;
+          }
+          const onAbort = () => {
+            abortedSignals.push(signal.aborted);
+            const abortErr = new Error("The operation was aborted.");
+            abortErr.name = "AbortError";
+            reject(abortErr);
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+        })
+    );
+
+    await expect(
+      fetchActiveCampaignsAndInventory("tok", hangingFetch, {
+        timeoutMs: 10,
+        maxRetries: 2,
+        retryDelayMs: 0
+      })
+    ).rejects.toMatchObject({
+      name: "TwitchGqlError",
+      authState: "error",
+      message: expect.stringContaining("timed out")
+    });
+
+    expect(hangingFetch).toHaveBeenCalledTimes(3);
+    expect(abortedSignals).toEqual([true, true, true]);
+  });
+
+  it("retries 429 (respecting Retry-After) and 503 until success, while failing immediately on 401", async () => {
+    const sleepCalls: number[] = [];
+    const sleep = vi.fn(async (ms: number) => {
+      sleepCalls.push(ms);
+    });
+
+    const stage1Success = jsonResponse([
+      {
+        data: {
+          currentUser: {
+            id: "u-1",
+            login: "viewer_login",
+            dropCampaigns: [
+              {
+                id: "camp-retry",
+                name: "Retry Campaign",
+                status: "ACTIVE",
+                startAt: "2026-12-20T00:00:00.000Z",
+                endAt: "2026-12-30T00:00:00.000Z",
+                game: { id: "g-1", name: "Rust", slug: "rust" },
+                timeBasedDrops: [
+                  {
+                    id: "d-1",
+                    name: "Door",
+                    requiredMinutesWatched: 60,
+                    self: { currentMinutesWatched: 0, isClaimed: false }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        data: {
+          currentUser: {
+            id: "u-1",
+            inventory: { dropCampaignsInProgress: [], gameEventDrops: [] }
+          }
+        }
+      }
+    ]);
+
+    const retryFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response("rate limited", {
+          status: 429,
+          headers: { "Retry-After": "2" }
+        })
+      )
+      .mockResolvedValueOnce(new Response("unavailable", { status: 503 }))
+      .mockResolvedValueOnce(stage1Success);
+
+    const result = await fetchCampaignsWithDiagnostics("tok", retryFetch, {
+      maxRetries: 2,
+      retryDelayMs: 250,
+      sleep
+    });
+
+    expect(retryFetch).toHaveBeenCalledTimes(3);
+    expect(sleepCalls).toEqual([2000, 500]);
+    expect(result.partialFailure).toBe(false);
+    expect(result.campaigns).toHaveLength(1);
+    expect(result.campaigns[0].id).toBe("camp-retry");
+
+    const unauthFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(new Response("unauthorized", { status: 401 }));
+
+    await expect(
+      fetchCampaignsWithDiagnostics("tok", unauthFetch, {
+        maxRetries: 2,
+        retryDelayMs: 0,
+        sleep
+      })
+    ).rejects.toMatchObject({
+      name: "TwitchGqlError",
+      authState: "logged_out"
+    });
+    expect(unauthFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips Stage 2 when viewerLogin is missing and marks unexpanded active campaigns detailsUnavailable", async () => {
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse([
+        {
+          data: {
+            currentUser: {
+              id: "u-1",
+              dropCampaigns: [
+                {
+                  id: "unexpanded-1",
+                  name: "Hidden Drops Campaign",
+                  status: "ACTIVE",
+                  startAt: "2026-12-20T00:00:00.000Z",
+                  endAt: "2026-12-30T00:00:00.000Z",
+                  game: { id: "g-1", name: "Escape from Tarkov" }
+                }
+              ]
+            }
+          }
+        },
+        {
+          data: {
+            currentUser: {
+              id: "u-1",
+              inventory: {
+                dropCampaignsInProgress: [
+                  {
+                    id: "expanded-1",
+                    name: "Expanded Campaign",
+                    status: "ACTIVE",
+                    startAt: "2026-12-20T00:00:00.000Z",
+                    endAt: "2026-12-30T00:00:00.000Z",
+                    game: { id: "g-2", name: "Rust" },
+                    timeBasedDrops: [
+                      {
+                        id: "d-1",
+                        name: "Skin",
+                        requiredMinutesWatched: 60,
+                        self: { currentMinutesWatched: 20, isClaimed: false }
+                      }
+                    ]
+                  }
+                ],
+                gameEventDrops: []
+              }
+            }
+          }
+        }
+      ])
+    );
+
+    const result = await fetchCampaignsWithDiagnostics("tok", mockFetch);
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(result.partialFailure).toBe(true);
+    expect(result.warningMessage).toContain("Viewer login unavailable");
+
+    const unexpanded = result.campaigns.find((c) => c.id === "unexpanded-1");
+    expect(unexpanded?.detailsUnavailable).toBe(true);
+    expect(unexpanded?.watchDrops).toEqual([]);
+
+    const expanded = result.campaigns.find((c) => c.id === "expanded-1");
+    expect(expanded?.detailsUnavailable).toBeUndefined();
+    expect(expanded?.watchDrops).toHaveLength(1);
+  });
+
+  it("marks affected unexpanded campaigns detailsUnavailable and returns partialFailure on Stage 2 IntegrityCheckFailed, HTTP 500, or null dropCampaign", async () => {
+    const stage1Payload = [
+      {
+        data: {
+          currentUser: {
+            id: "u-1",
+            login: "viewer_login",
+            dropCampaigns: [
+              {
+                id: "camp-integrity",
+                name: "Integrity Failed Campaign",
+                status: "ACTIVE",
+                startAt: "2026-12-20T00:00:00.000Z",
+                endAt: "2026-12-30T00:00:00.000Z",
+                game: { id: "g-1", name: "Game A" }
+              },
+              {
+                id: "camp-null",
+                name: "Null DropCampaign",
+                status: "ACTIVE",
+                startAt: "2026-12-20T00:00:00.000Z",
+                endAt: "2026-12-30T00:00:00.000Z",
+                game: { id: "g-2", name: "Game B" }
+              },
+              {
+                id: "camp-ok",
+                name: "Working Campaign",
+                status: "ACTIVE",
+                startAt: "2026-12-20T00:00:00.000Z",
+                endAt: "2026-12-30T00:00:00.000Z",
+                game: { id: "g-3", name: "Game C" }
+              }
+            ]
+          }
+        }
+      },
+      {
+        data: {
+          currentUser: {
+            id: "u-1",
+            inventory: { dropCampaignsInProgress: [], gameEventDrops: [] }
+          }
+        }
+      }
+    ];
+
+    const partialStage2Fetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(stage1Payload))
+      .mockResolvedValueOnce(
+        jsonResponse([
+          {
+            errors: [
+              {
+                message: "failed integrity check",
+                extensions: { code: "IntegrityCheckFailed" }
+              }
+            ],
+            data: { user: { dropCampaign: null } }
+          },
+          {
+            data: { user: { dropCampaign: null } }
+          },
+          {
+            data: {
+              user: {
+                dropCampaign: {
+                  id: "camp-ok",
+                  timeBasedDrops: [
+                    {
+                      id: "d-ok",
+                      name: "Emote",
+                      requiredMinutesWatched: 30,
+                      self: { currentMinutesWatched: 0, isClaimed: false }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ])
+      );
+
+    const partialResult = await fetchCampaignsWithDiagnostics(
+      "tok",
+      partialStage2Fetch,
+      { retryDelayMs: 0 }
+    );
+
+    expect(partialResult.partialFailure).toBe(true);
+    expect(partialResult.warningMessage).toBe(
+      "Some campaign drop details could not be loaded."
+    );
+    expect(
+      partialResult.campaigns.find((c) => c.id === "camp-integrity")
+        ?.detailsUnavailable
+    ).toBe(true);
+    expect(
+      partialResult.campaigns.find((c) => c.id === "camp-null")
+        ?.detailsUnavailable
+    ).toBe(true);
+    const okCamp = partialResult.campaigns.find((c) => c.id === "camp-ok");
+    expect(okCamp?.detailsUnavailable).toBeUndefined();
+    expect(okCamp?.watchDrops).toHaveLength(1);
+
+    // Also verify HTTP 500 on Stage 2 marks all unexpanded campaigns in the batch as detailsUnavailable
+    const stage2ServerErrFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse(stage1Payload))
+      .mockResolvedValue(new Response("server error", { status: 500 }));
+
+    const batchFailResult = await fetchCampaignsWithDiagnostics(
+      "tok",
+      stage2ServerErrFetch,
+      { retryDelayMs: 0, maxRetries: 1 }
+    );
+
+    expect(batchFailResult.partialFailure).toBe(true);
+    expect(
+      batchFailResult.campaigns.every((c) => c.detailsUnavailable === true)
+    ).toBe(true);
   });
 });

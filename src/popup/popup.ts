@@ -219,6 +219,16 @@ function renderBanner(cache: CampaignCache | null): void {
     return;
   }
 
+  if (cache?.authState === "authenticated" && cache.partialFailure) {
+    authBanner.classList.add("warning");
+    const message =
+      cache.warningMessage?.trim() ||
+      "Some campaign drop details could not be loaded.";
+    authBanner.textContent = message;
+    authBanner.hidden = false;
+    return;
+  }
+
   authBanner.replaceChildren();
   authBanner.hidden = true;
 }

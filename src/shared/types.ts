@@ -45,6 +45,8 @@ export interface CampaignSnapshot {
   watchDrops: WatchDropStatus[];
   /** Informational count of excluded sub-only / event-based drops. */
   ignoredSubDropCount: number;
+  /** True when Stage 2 failed to load drop details for an unexpanded active campaign. */
+  detailsUnavailable?: boolean;
 }
 
 export interface EvaluatedCampaign {
@@ -72,6 +74,10 @@ export interface CampaignCache {
   source: "gql" | "dom";
   authState: "authenticated" | "logged_out" | "error";
   errorMessage?: string;
+  partialFailure?: boolean;
+  warningMessage?: string;
+  lastAttemptedAt?: number;
+  lastErrorAt?: number;
   campaigns: CampaignSnapshot[];
 }
 

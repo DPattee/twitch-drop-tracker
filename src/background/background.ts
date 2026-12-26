@@ -22,7 +22,7 @@ import {
 } from "../shared/storage";
 import {
   TwitchGqlError,
-  fetchActiveCampaignsAndInventory,
+  fetchCampaignsWithDiagnostics,
   getTwitchAuthToken
 } from "../shared/twitchGql";
 import type {
@@ -40,6 +40,10 @@ const BADGE_COLOR_EXPIRING = "#ffb300";
 const BADGE_COLOR_DEFAULT = "#9147ff";
 
 let inFlightScan: Promise<CampaignCache> | null = null;
+let scanGeneration = 0;
+let badgeUpdateSeq = 0;
+let latestInvalidation: { generation: number; cache: CampaignCache } | null =
+  null;
 
 async function configureAlarm(scanIntervalMinutes: number): Promise<void> {
   if (!Number.isFinite(scanIntervalMinutes) || scanIntervalMinutes <= 0) {
@@ -56,12 +60,17 @@ async function updateBadgeFromState(
   campaigns?: CampaignSnapshot[],
   prefs?: Record<string, GamePreference>
 ): Promise<void> {
+  const seq = ++badgeUpdateSeq;
   const [resolvedCampaigns, resolvedPrefs] = await Promise.all([
     campaigns !== undefined
       ? Promise.resolve(campaigns)
       : getCampaignCache().then((cache) => cache?.campaigns ?? []),
     prefs !== undefined ? Promise.resolve(prefs) : getGamePreferences()
   ]);
+
+  if (seq !== badgeUpdateSeq) {
+    return;
+  }
 
   const evaluated = evaluateAllCampaigns(resolvedCampaigns, resolvedPrefs);
   const summary = getBadgeSummary(evaluated);
@@ -242,72 +251,164 @@ async function focusOrOpenCampaigns(
   await chrome.tabs.create({ url: targetUrl });
 }
 
+async function restoreSupersededCache(fallback: CampaignCache): Promise<CampaignCache> {
+  if (latestInvalidation && latestInvalidation.generation === scanGeneration) {
+    await saveCampaignCache(latestInvalidation.cache);
+    await updateBadgeFromState(latestInvalidation.cache.campaigns);
+    return latestInvalidation.cache;
+  }
+  return (await getCampaignCache()) ?? fallback;
+}
+
 async function executeCampaignScan(_trigger: "manual" | "alarm"): Promise<CampaignCache> {
+  const generation = scanGeneration;
+  if (latestInvalidation && latestInvalidation.generation < generation) {
+    latestInvalidation = null;
+  }
+
   const token = await getTwitchAuthToken();
+  if (generation !== scanGeneration) {
+    return (
+      (await getCampaignCache()) ?? {
+        fetchedAt: 0,
+        lastAttemptedAt: Date.now(),
+        source: "gql",
+        authState: "logged_out",
+        campaigns: []
+      }
+    );
+  }
+
   if (!token) {
+    const now = Date.now();
     const cache: CampaignCache = {
-      fetchedAt: Date.now(),
+      fetchedAt: now,
+      lastAttemptedAt: now,
       source: "gql",
       authState: "logged_out",
       errorMessage: "Not logged in to Twitch.",
       campaigns: []
     };
+    if (generation !== scanGeneration) {
+      return (await getCampaignCache()) ?? cache;
+    }
     await saveCampaignCache(cache);
+    if (generation !== scanGeneration) {
+      return restoreSupersededCache(cache);
+    }
     await updateBadgeFromState([]);
+    if (generation !== scanGeneration) {
+      return restoreSupersededCache(cache);
+    }
     await notifyOpenCampaignsTabs(cache.fetchedAt);
     return cache;
   }
 
   try {
-    const campaigns = await fetchActiveCampaignsAndInventory(token);
+    const result = await fetchCampaignsWithDiagnostics(token);
+    const now = Date.now();
     const cache: CampaignCache = {
-      fetchedAt: Date.now(),
+      fetchedAt: now,
+      lastAttemptedAt: now,
       source: "gql",
       authState: "authenticated",
-      campaigns
+      ...(result.partialFailure
+        ? {
+            partialFailure: true,
+            ...(result.warningMessage
+              ? { warningMessage: result.warningMessage }
+              : {})
+          }
+        : {}),
+      campaigns: result.campaigns
     };
+    if (generation !== scanGeneration) {
+      return (await getCampaignCache()) ?? cache;
+    }
     await saveCampaignCache(cache);
+    if (generation !== scanGeneration) {
+      return restoreSupersededCache(cache);
+    }
 
     const [settings, initialPrefs] = await Promise.all([
       getSettings(),
       getGamePreferences()
     ]);
-    const prefs = await backfillGameMetadata(campaigns, initialPrefs);
-    const evaluated = evaluateAllCampaigns(campaigns, prefs);
+    if (generation !== scanGeneration) {
+      return (await getCampaignCache()) ?? cache;
+    }
 
-    await updateBadgeFromState(campaigns, prefs);
+    const prefs = await backfillGameMetadata(result.campaigns, initialPrefs);
+    if (generation !== scanGeneration) {
+      return (await getCampaignCache()) ?? cache;
+    }
+
+    const evaluated = evaluateAllCampaigns(result.campaigns, prefs);
+
+    await updateBadgeFromState(result.campaigns, prefs);
+    if (generation !== scanGeneration) {
+      return (await getCampaignCache()) ?? cache;
+    }
+
     await notifyNewActiveCampaigns(evaluated, settings);
+    if (generation !== scanGeneration) {
+      return (await getCampaignCache()) ?? cache;
+    }
+
     await notifyOpenCampaignsTabs(cache.fetchedAt);
     return cache;
   } catch (err) {
     if (err instanceof TwitchGqlError && err.authState === "logged_out") {
+      const now = Date.now();
       const cache: CampaignCache = {
-        fetchedAt: Date.now(),
+        fetchedAt: now,
+        lastAttemptedAt: now,
         source: "gql",
         authState: "logged_out",
         errorMessage: err.message,
         campaigns: []
       };
+      if (generation !== scanGeneration) {
+        return (await getCampaignCache()) ?? cache;
+      }
       await saveCampaignCache(cache);
+      if (generation !== scanGeneration) {
+        return restoreSupersededCache(cache);
+      }
       await updateBadgeFromState([]);
+      if (generation !== scanGeneration) {
+        return restoreSupersededCache(cache);
+      }
       await notifyOpenCampaignsTabs(cache.fetchedAt);
       return cache;
     }
 
     const previous = await getCampaignCache();
+    const now = Date.now();
     const errorMessage =
       err instanceof Error
         ? err.message
         : "Failed to refresh Twitch Drops campaigns.";
     const cache: CampaignCache = {
-      fetchedAt: Date.now(),
+      fetchedAt: previous?.fetchedAt ?? 0,
+      lastAttemptedAt: now,
+      lastErrorAt: now,
       source: "gql",
       authState: "error",
       errorMessage,
       campaigns: previous?.campaigns ?? []
     };
+    if (generation !== scanGeneration) {
+      return previous ?? cache;
+    }
     await saveCampaignCache(cache);
+    if (generation !== scanGeneration) {
+      return restoreSupersededCache(cache);
+    }
     await updateBadgeFromState(cache.campaigns);
+    if (generation !== scanGeneration) {
+      return restoreSupersededCache(cache);
+    }
     await notifyOpenCampaignsTabs(cache.fetchedAt);
     return cache;
   }
@@ -340,6 +441,76 @@ async function handleNotificationClick(notificationId: string): Promise<void> {
   }
 }
 
+function isTwitchAuthTokenCookie(cookie: chrome.cookies.Cookie): boolean {
+  if (cookie.name !== "auth-token") {
+    return false;
+  }
+  const domain = cookie.domain.replace(/^\./, "").toLowerCase();
+  return domain === "twitch.tv" || domain.endsWith(".twitch.tv");
+}
+
+export async function handleAuthCookieChanged(
+  changeInfo: chrome.cookies.CookieChangeInfo
+): Promise<void> {
+  if (!changeInfo?.cookie || !isTwitchAuthTokenCookie(changeInfo.cookie)) {
+    return;
+  }
+
+  if (changeInfo.removed && changeInfo.cause === "overwrite") {
+    return;
+  }
+
+  const myGeneration = ++scanGeneration;
+  const now = Date.now();
+
+  if (changeInfo.removed) {
+    const loggedOutCache: CampaignCache = {
+      fetchedAt: 0,
+      lastAttemptedAt: now,
+      source: "gql",
+      authState: "logged_out",
+      errorMessage: "Not logged in to Twitch.",
+      campaigns: []
+    };
+    latestInvalidation = { generation: myGeneration, cache: loggedOutCache };
+    await saveCampaignCache(loggedOutCache);
+    if (myGeneration !== scanGeneration) {
+      return;
+    }
+    await updateBadgeFromState([]);
+    if (myGeneration !== scanGeneration) {
+      return;
+    }
+    await notifyOpenCampaignsTabs(now);
+    return;
+  }
+
+  const invalidatedCache: CampaignCache = {
+    fetchedAt: 0,
+    lastAttemptedAt: now,
+    source: "gql",
+    authState: "logged_out",
+    campaigns: []
+  };
+  latestInvalidation = { generation: myGeneration, cache: invalidatedCache };
+  await saveCampaignCache(invalidatedCache);
+  if (myGeneration !== scanGeneration) {
+    return;
+  }
+  await updateBadgeFromState([]);
+  if (inFlightScan) {
+    try {
+      await inFlightScan;
+    } catch {
+      // Ignore superseded scan errors before refreshing for the new session.
+    }
+  }
+  if (myGeneration !== scanGeneration) {
+    return;
+  }
+  await runCampaignScan("manual");
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   void initializeServiceWorker();
 });
@@ -358,6 +529,10 @@ chrome.notifications.onClicked.addListener((notificationId) => {
   void handleNotificationClick(notificationId);
 });
 
+chrome.cookies.onChanged.addListener((changeInfo) => {
+  void handleAuthCookieChanged(changeInfo);
+});
+
 chrome.runtime.onMessage.addListener(
   (message: RuntimeRequest, _sender, sendResponse) => {
     if (!message || typeof message.type !== "string") {
@@ -370,8 +545,11 @@ chrome.runtime.onMessage.addListener(
           sendResponse({ ok: true, cache });
         })
         .catch((err) => {
+          const now = Date.now();
           const fallbackCache: CampaignCache = {
-            fetchedAt: Date.now(),
+            fetchedAt: 0,
+            lastAttemptedAt: now,
+            lastErrorAt: now,
             source: "gql",
             authState: "error",
             errorMessage:
