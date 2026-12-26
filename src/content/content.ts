@@ -30,6 +30,20 @@ const RECONCILE_DEBOUNCE_MS = 100;
 const INITIAL_REFRESH_STALE_MS = 5 * 60 * 1000;
 const FOCUS_PULSE_MS = 1800;
 const TOAST_AUTO_HIDE_MS = 6000;
+const ROUTE_POLL_INTERVAL_MS = 1000;
+
+interface NavigationLike extends EventTarget {
+  addEventListener(
+    type: "navigate" | "navigatesuccess" | string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | AddEventListenerOptions
+  ): void;
+  removeEventListener(
+    type: "navigate" | "navigatesuccess" | string,
+    listener: EventListenerOrEventListenerObject | null,
+    options?: boolean | EventListenerOptions
+  ): void;
+}
 
 let tempShowHidden = false;
 let tempOnlyFollowed = false;
@@ -47,9 +61,18 @@ let rerunRequested = false;
 let activePulseTimer: number | null = null;
 let activePulseEl: HTMLElement | null = null;
 let toastTimer: number | null = null;
+let observerAttached = false;
+let urlPollTimer: number | null = null;
+let activeNavigation: NavigationLike | null = null;
+let unsubscribeStorageChanged: (() => void) | null = null;
+let isCleanedUp = false;
 
-function isDropsCampaignsPage(): boolean {
+export function isDropsCampaignsPage(): boolean {
   return window.location.pathname.startsWith("/drops/campaigns");
+}
+
+export function isObserverAttached(): boolean {
+  return observerAttached;
 }
 
 function buildPageStatus(): PageStatusResponse {
@@ -67,7 +90,7 @@ function buildPageStatus(): PageStatusResponse {
   };
 }
 
-function extractDeepLinkGameKey(hash: string): string | null {
+export function extractDeepLinkGameKey(hash: string): string | null {
   if (!hash) {
     return null;
   }
@@ -139,7 +162,7 @@ function resetPageState(): void {
   dismissErrorToast();
 }
 
-function matchSnapshotForRow(
+export function matchSnapshotForRow(
   row: ParsedCampaignRow,
   pref: GamePreference | undefined,
   campaigns: CampaignSnapshot[],
@@ -273,7 +296,7 @@ function findRowElementForScroll(
   return rows.find((row) => row.gameKey === normalized)?.rowEl ?? null;
 }
 
-async function scrollToGame(
+export async function scrollToGame(
   gameKey: string,
   campaignId?: string
 ): Promise<boolean> {
@@ -304,7 +327,10 @@ async function scrollToGame(
   return true;
 }
 
-async function reconcilePage(): Promise<void> {
+export async function reconcilePage(): Promise<void> {
+  if (isCleanedUp) {
+    return;
+  }
   if (isReconciling) {
     rerunRequested = true;
     return;
@@ -315,7 +341,8 @@ async function reconcilePage(): Promise<void> {
     do {
       rerunRequested = false;
 
-      if (!isDropsCampaignsPage()) {
+      if (!isDropsCampaignsPage() || isCleanedUp) {
+        detachObserver();
         resetPageState();
         wasOnDropsCampaignsPage = false;
         continue;
@@ -331,6 +358,13 @@ async function reconcilePage(): Promise<void> {
         getGamePreferences(),
         getCampaignCache()
       ]);
+
+      if (!isDropsCampaignsPage() || isCleanedUp) {
+        detachObserver();
+        resetPageState();
+        wasOnDropsCampaignsPage = false;
+        continue;
+      }
 
       // Non-blocking refresh if cache is absent or older than 5 minutes.
       if (!hasTriggeredInitialRefresh) {
@@ -493,6 +527,9 @@ async function reconcilePage(): Promise<void> {
 }
 
 function scheduleReconcile(): void {
+  if (isCleanedUp || !isDropsCampaignsPage()) {
+    return;
+  }
   if (reconcileTimer !== null) {
     window.clearTimeout(reconcileTimer);
   }
@@ -500,6 +537,61 @@ function scheduleReconcile(): void {
     reconcileTimer = null;
     void reconcilePage();
   }, RECONCILE_DEBOUNCE_MS);
+}
+
+function getWindowNavigation(): NavigationLike | null {
+  if (typeof window === "undefined" || !("navigation" in window)) {
+    return null;
+  }
+  const nav = (window as Window & { navigation?: unknown }).navigation;
+  if (
+    nav &&
+    typeof nav === "object" &&
+    typeof (nav as Partial<NavigationLike>).addEventListener === "function" &&
+    typeof (nav as Partial<NavigationLike>).removeEventListener === "function"
+  ) {
+    return nav as NavigationLike;
+  }
+  return null;
+}
+
+export function attachObserver(): boolean {
+  if (isCleanedUp || !isDropsCampaignsPage()) {
+    return false;
+  }
+  if (observerAttached) {
+    return true;
+  }
+  const target = document.body ?? document.documentElement;
+  if (!target) {
+    return false;
+  }
+  observer.observe(target, {
+    childList: true,
+    subtree: true
+  });
+  observerAttached = true;
+  return true;
+}
+
+export function detachObserver(): void {
+  if (observerAttached) {
+    observer.disconnect();
+    observerAttached = false;
+  }
+  if (reconcileTimer !== null) {
+    window.clearTimeout(reconcileTimer);
+    reconcileTimer = null;
+  }
+  if (activePulseTimer !== null) {
+    window.clearTimeout(activePulseTimer);
+    activePulseTimer = null;
+  }
+  if (activePulseEl) {
+    activePulseEl.classList.remove("tdt-focus-pulse");
+    activePulseEl = null;
+  }
+  rerunRequested = false;
 }
 
 function isNodeInsideExtensionUi(node: Node): boolean {
@@ -532,7 +624,10 @@ function isExtensionOnlyMutation(mutations: MutationRecord[]): boolean {
   return true;
 }
 
-function handleRouteChange(): void {
+export function handleRouteChange(): void {
+  if (isCleanedUp) {
+    return;
+  }
   const currentUrl = window.location.href;
   if (currentUrl === lastUrl) {
     return;
@@ -540,84 +635,98 @@ function handleRouteChange(): void {
   lastUrl = currentUrl;
 
   if (!isDropsCampaignsPage()) {
+    detachObserver();
     resetPageState();
     wasOnDropsCampaignsPage = false;
     return;
   }
 
   pendingDeepLinkKey = extractDeepLinkGameKey(window.location.hash);
-  scheduleReconcile();
+  attachObserver();
+  void reconcilePage();
 }
 
-chrome.runtime.onMessage.addListener(
-  (message: RuntimeRequest, _sender, sendResponse) => {
-    if (!message || typeof message !== "object") {
-      return false;
-    }
-
-    switch (message.type) {
-      case "GET_PAGE_STATUS": {
-        sendResponse(buildPageStatus());
-        return false;
-      }
-      case "SET_TEMP_SHOW_HIDDEN": {
-        const next = applyTempShowHidden(
-          { tempShowHidden, tempOnlyFollowed },
-          Boolean(message.enabled)
-        );
-        tempShowHidden = next.tempShowHidden;
-        tempOnlyFollowed = next.tempOnlyFollowed;
-        void reconcilePage().then(() => {
-          sendResponse(buildPageStatus());
-        });
-        return true;
-      }
-      case "SET_TEMP_ONLY_FOLLOWED": {
-        const next = applyTempOnlyFollowed(
-          { tempShowHidden, tempOnlyFollowed },
-          Boolean(message.enabled)
-        );
-        tempShowHidden = next.tempShowHidden;
-        tempOnlyFollowed = next.tempOnlyFollowed;
-        void reconcilePage().then(() => {
-          sendResponse(buildPageStatus());
-        });
-        return true;
-      }
-      case "SCROLL_TO_GAME": {
-        void scrollToGame(message.gameKey, message.campaignId).then((found) => {
-          sendResponse({ ok: true, found });
-        });
-        return true;
-      }
-      case "CAMPAIGN_DATA_UPDATED": {
-        scheduleReconcile();
-        sendResponse({ ok: true });
-        return false;
-      }
-      default:
-        return false;
-    }
-  }
-);
-
-onStorageChanged((_changes, areaName) => {
-  if (areaName !== "sync" && areaName !== "local") {
+function handleHashChange(): void {
+  if (isCleanedUp) {
     return;
   }
-  scheduleReconcile();
-});
-
-window.addEventListener("popstate", handleRouteChange);
-window.addEventListener("hashchange", () => {
+  const prevUrl = lastUrl;
   handleRouteChange();
-  if (isDropsCampaignsPage()) {
+  if (prevUrl === window.location.href && isDropsCampaignsPage()) {
     const key = extractDeepLinkGameKey(window.location.hash);
     if (key) {
       pendingDeepLinkKey = key;
       scheduleReconcile();
     }
   }
+}
+
+function handleRuntimeMessage(
+  message: RuntimeRequest,
+  _sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: unknown) => void
+): boolean {
+  if (!message || typeof message !== "object") {
+    return false;
+  }
+
+  switch (message.type) {
+    case "GET_PAGE_STATUS": {
+      sendResponse(buildPageStatus());
+      return false;
+    }
+    case "SET_TEMP_SHOW_HIDDEN": {
+      const next = applyTempShowHidden(
+        { tempShowHidden, tempOnlyFollowed },
+        Boolean(message.enabled)
+      );
+      tempShowHidden = next.tempShowHidden;
+      tempOnlyFollowed = next.tempOnlyFollowed;
+      void reconcilePage().then(() => {
+        sendResponse(buildPageStatus());
+      });
+      return true;
+    }
+    case "SET_TEMP_ONLY_FOLLOWED": {
+      const next = applyTempOnlyFollowed(
+        { tempShowHidden, tempOnlyFollowed },
+        Boolean(message.enabled)
+      );
+      tempShowHidden = next.tempShowHidden;
+      tempOnlyFollowed = next.tempOnlyFollowed;
+      void reconcilePage().then(() => {
+        sendResponse(buildPageStatus());
+      });
+      return true;
+    }
+    case "SCROLL_TO_GAME": {
+      void scrollToGame(message.gameKey, message.campaignId).then((found) => {
+        sendResponse({ ok: true, found });
+      });
+      return true;
+    }
+    case "CAMPAIGN_DATA_UPDATED": {
+      if (isDropsCampaignsPage()) {
+        scheduleReconcile();
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+chrome.runtime.onMessage.addListener(handleRuntimeMessage);
+
+unsubscribeStorageChanged = onStorageChanged((_changes, areaName) => {
+  if (areaName !== "sync" && areaName !== "local") {
+    return;
+  }
+  if (!isDropsCampaignsPage()) {
+    return;
+  }
+  scheduleReconcile();
 });
 
 const observer = new MutationObserver((mutations) => {
@@ -630,12 +739,64 @@ const observer = new MutationObserver((mutations) => {
   }
 });
 
-observer.observe(document.documentElement, {
-  childList: true,
-  subtree: true
-});
+export function cleanupContentScript(): void {
+  if (isCleanedUp) {
+    return;
+  }
+  isCleanedUp = true;
+  detachObserver();
+  resetPageState();
+  wasOnDropsCampaignsPage = false;
+
+  if (urlPollTimer !== null) {
+    window.clearInterval(urlPollTimer);
+    urlPollTimer = null;
+  }
+  if (activeNavigation) {
+    activeNavigation.removeEventListener("navigatesuccess", handleRouteChange);
+    activeNavigation.removeEventListener("navigate", handleRouteChange);
+    activeNavigation = null;
+  }
+  window.removeEventListener("popstate", handleRouteChange);
+  window.removeEventListener("hashchange", handleHashChange);
+  window.removeEventListener("pagehide", cleanupContentScript);
+  window.removeEventListener("unload", cleanupContentScript);
+
+  if (unsubscribeStorageChanged) {
+    unsubscribeStorageChanged();
+    unsubscribeStorageChanged = null;
+  }
+  if (
+    typeof chrome !== "undefined" &&
+    chrome.runtime?.onMessage?.removeListener
+  ) {
+    chrome.runtime.onMessage.removeListener(handleRuntimeMessage);
+  }
+}
+
+function initRouteTracking(): void {
+  activeNavigation = getWindowNavigation();
+  if (activeNavigation) {
+    activeNavigation.addEventListener("navigatesuccess", handleRouteChange);
+    activeNavigation.addEventListener("navigate", handleRouteChange);
+  } else {
+    urlPollTimer = window.setInterval(() => {
+      if (window.location.href !== lastUrl) {
+        handleRouteChange();
+      }
+    }, ROUTE_POLL_INTERVAL_MS);
+  }
+
+  window.addEventListener("popstate", handleRouteChange);
+  window.addEventListener("hashchange", handleHashChange);
+  window.addEventListener("pagehide", cleanupContentScript);
+  window.addEventListener("unload", cleanupContentScript);
+}
+
+initRouteTracking();
 
 if (isDropsCampaignsPage()) {
   pendingDeepLinkKey = extractDeepLinkGameKey(window.location.hash);
+  attachObserver();
   void reconcilePage();
 }

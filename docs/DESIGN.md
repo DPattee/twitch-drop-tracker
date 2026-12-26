@@ -428,8 +428,9 @@ Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
   - `[DELETE]` `src/content.css`
   - `[NEW]` `tests/domParser.test.ts` — `jsdom` fixtures verifying row discovery, game title extraction, fallback date parsing, and idempotent control mounting without duplicating buttons.
 - **Content Script Behaviors:**
-  - SPA route tracking (`popstate` + debounced `MutationObserver` ignoring mutations inside `.tdt-root` / `.tdt-row-controls`).
-  - Resets `tempShowHidden = false` on page load and whenever navigating off `/drops/campaigns`.
+  - Lightweight SPA route detection (`window.navigation` `'navigatesuccess'`/`'navigate'` when available, plus `popstate`/`hashchange` and a minimal `1000ms` URL-check fallback only when `window.navigation` is absent, cleaned up on `pagehide`/`unload` and via `cleanupContentScript()`).
+  - `/drops/campaigns`-only `MutationObserver`: attaches via `attachObserver()` to `document.body ?? document.documentElement` (`{ childList: true, subtree: true }`, ignoring mutations inside `.tdt-root` / `.tdt-row-controls`) ONLY while on `/drops/campaigns` (zero `MutationObserver`s on non-Drops Twitch pages). Leaving `/drops/campaigns` calls `detachObserver()` to `disconnect()`, clears `reconcileTimer` and `activePulseTimer`, resets transient page state, and removes `.tdt-focus-pulse`.
+  - Resets `tempShowHidden = false` and `tempOnlyFollowed = false` on page load and whenever navigating off `/drops/campaigns`.
   - `reconcilePage()` (100ms debounced):
     - Loads `ExtensionSettings`, `GamePreference` map, and `CampaignCache`.
     - Matches each DOM row to GQL `CampaignSnapshot`s (by `gameKey`, disambiguating multi-campaign games by campaign title/order), falling back to `fallbackEndAt` when GQL snapshot is missing.
