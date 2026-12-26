@@ -3,6 +3,7 @@
   "name": "Twitch Drop Tracker",
   "version": "0.3.0",
   "description": "Filter Twitch Drops campaigns and get notified when followed games have active drops.",
+  "incognito": "split",
   "permissions": [
     "storage",
     "cookies",

@@ -505,3 +505,95 @@ describe("options page storage quota and rate-limit error handling", () => {
     expect(document.querySelectorAll("#ignored-list .game-row")).toHaveLength(0);
   });
 });
+
+describe("options page incognito live cache updates", () => {
+  let listeners: Set<ChangeListener>;
+  let syncArea: ReturnType<typeof createMockStorageArea>;
+  let localArea: ReturnType<typeof createMockStorageArea>;
+
+  beforeEach(() => {
+    vi.resetModules();
+    document.body.innerHTML = loadOptionsBodyHtml();
+
+    listeners = new Set();
+    syncArea = createMockStorageArea("sync", listeners);
+    localArea = createMockStorageArea("local", listeners);
+
+    vi.stubGlobal("chrome", {
+      extension: { inIncognitoContext: true },
+      storage: {
+        sync: syncArea,
+        local: localArea,
+        onChanged: {
+          addListener: vi.fn((cb: ChangeListener) => listeners.add(cb)),
+          removeListener: vi.fn((cb: ChangeListener) =>
+            listeners.delete(cb)
+          )
+        }
+      }
+    });
+  });
+
+  afterEach(() => {
+    window.dispatchEvent(new Event("beforeunload"));
+    document.body.innerHTML = "";
+    vi.unstubAllGlobals();
+  });
+
+  it("updates Active drop badges live from tdt_campaign_cache_incognito and ignores regular tdt_campaign_cache", async () => {
+    const storage = await import("../src/shared/storage");
+    const followedGame: GamePreference = {
+      key: "valorant",
+      displayName: "VALORANT",
+      status: "followed",
+      twitchGameId: "g-val",
+      updatedAt: 100
+    };
+    await storage.replaceAllGamePreferences([followedGame]);
+
+    await import("../src/options/options");
+
+    // Wait for initial render
+    await vi.waitFor(() => {
+      expect(document.querySelector("#followed-list .game-name")?.textContent).toBe(
+        "VALORANT"
+      );
+    });
+    expect(document.querySelector("#followed-list .badge-active")).toBeNull();
+
+    const activeCache: CampaignCache = {
+      fetchedAt: Date.now(),
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [
+        {
+          id: "camp-val-1",
+          name: "VALORANT Drops",
+          status: "ACTIVE",
+          gameId: "g-val",
+          gameKey: "valorant",
+          gameName: "VALORANT",
+          startAt: "2026-12-01T00:00:00.000Z",
+          endAt: "2099-12-31T23:59:59.000Z",
+          watchDrops: [],
+          ignoredSubDropCount: 0
+        }
+      ]
+    };
+
+    // Regular cache write must be ignored in incognito context
+    await localArea.set({ [storage.CAMPAIGN_CACHE_KEY]: activeCache });
+    await Promise.resolve();
+    expect(document.querySelector("#followed-list .badge-active")).toBeNull();
+
+    // Incognito cache write must trigger live badge update
+    await localArea.set({
+      [storage.CAMPAIGN_CACHE_INCOGNITO_KEY]: activeCache
+    });
+
+    await vi.waitFor(() => {
+      const badge = document.querySelector("#followed-list .badge-active");
+      expect(badge?.textContent).toBe("Active drop");
+    });
+  });
+});
