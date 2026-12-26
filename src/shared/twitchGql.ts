@@ -4,6 +4,23 @@ import type { CampaignSnapshot, WatchDropStatus } from "./types";
 export const TWITCH_GQL_ENDPOINT = "https://gql.twitch.tv/gql";
 export const TWITCH_CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 export const DETAILS_BATCH_SIZE = 25;
+export const DEFAULT_GQL_TIMEOUT_MS = 15_000;
+export const MAX_GQL_RETRIES = 2;
+export const DEFAULT_RETRY_DELAY_MS = 500;
+export const MAX_RETRY_AFTER_MS = 30_000;
+
+export interface GqlFetchOptions {
+  timeoutMs?: number;
+  maxRetries?: number;
+  retryDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface GqlFetchResult {
+  campaigns: CampaignSnapshot[];
+  partialFailure: boolean;
+  warningMessage?: string;
+}
 
 const AUTH_ERROR_PATTERN = /unauth|invalid.*token|not logged in|oauth/i;
 
@@ -702,49 +719,175 @@ function getGqlErrorMessages(envelope: GqlResponseEnvelope): string[] {
   return messages;
 }
 
+function defaultSleep(ms: number): Promise<void> {
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  nowMs: number = Date.now()
+): number | null {
+  if (!headerValue) {
+    return null;
+  }
+  const trimmed = headerValue.trim();
+  if (!trimmed) {
+    return null;
+  }
+  if (/^\d+(\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(Math.round(seconds * 1000), MAX_RETRY_AFTER_MS);
+    }
+  }
+  const parsedDate = Date.parse(trimmed);
+  if (Number.isFinite(parsedDate)) {
+    return Math.min(Math.max(0, parsedDate - nowMs), MAX_RETRY_AFTER_MS);
+  }
+  return null;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof Error && err.name === "AbortError") ||
+    (isRecord(err) && err.name === "AbortError")
+  );
+}
+
 async function executeGqlBatch(
   operations: GqlOperation[],
   authToken: string,
-  fetchImpl: typeof fetch
+  fetchImpl: typeof fetch,
+  options: GqlFetchOptions = {}
 ): Promise<GqlResponseEnvelope[]> {
-  let response: Response;
-  try {
-    response = await fetchImpl(TWITCH_GQL_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Client-Id": TWITCH_CLIENT_ID,
-        Authorization: `OAuth ${authToken}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(operations)
-    });
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new TwitchGqlError(
-      `Network error contacting Twitch GQL: ${detail}`,
-      "error"
-    );
-  }
-
-  if (response.status === 401) {
-    throw new TwitchGqlError(
-      "Twitch authentication expired. Please log in again.",
-      "logged_out"
-    );
-  }
-
-  if (!response.ok) {
-    throw new TwitchGqlError(
-      `Twitch GQL request failed with HTTP ${response.status}.`,
-      "error"
-    );
-  }
+  const timeoutMs =
+    typeof options.timeoutMs === "number" &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs >= 0
+      ? options.timeoutMs
+      : DEFAULT_GQL_TIMEOUT_MS;
+  const maxRetries =
+    typeof options.maxRetries === "number" &&
+    Number.isFinite(options.maxRetries) &&
+    options.maxRetries >= 0
+      ? Math.floor(options.maxRetries)
+      : MAX_GQL_RETRIES;
+  const retryDelayMs =
+    typeof options.retryDelayMs === "number" &&
+    Number.isFinite(options.retryDelayMs) &&
+    options.retryDelayMs >= 0
+      ? options.retryDelayMs
+      : DEFAULT_RETRY_DELAY_MS;
+  const sleep = options.sleep ?? defaultSleep;
 
   let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    throw new TwitchGqlError("Twitch GQL returned invalid JSON.", "error");
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    const controller = new AbortController();
+    let didTimeout = false;
+    const timer = setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, timeoutMs);
+
+    let response: Response;
+    let shouldRetry = false;
+    let retryDelayOverrideMs: number | null = null;
+    let lastAttemptError: TwitchGqlError | null = null;
+
+    try {
+      response = await fetchImpl(TWITCH_GQL_ENDPOINT, {
+        method: "POST",
+        headers: {
+          "Client-Id": TWITCH_CLIENT_ID,
+          Authorization: `OAuth ${authToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(operations),
+        signal: controller.signal
+      });
+
+      if (response.status === 401) {
+        throw new TwitchGqlError(
+          "Twitch authentication expired. Please log in again.",
+          "logged_out"
+        );
+      }
+
+      if (
+        response.status === 429 ||
+        (response.status >= 500 && response.status <= 599)
+      ) {
+        shouldRetry = true;
+        retryDelayOverrideMs = parseRetryAfterMs(
+          response.headers?.get?.("Retry-After")
+        );
+        lastAttemptError = new TwitchGqlError(
+          `Twitch GQL request failed with HTTP ${response.status}.`,
+          "error"
+        );
+      } else if (!response.ok) {
+        throw new TwitchGqlError(
+          `Twitch GQL request failed with HTTP ${response.status}.`,
+          "error"
+        );
+      } else {
+        try {
+          payload = await response.json();
+          break;
+        } catch (jsonErr) {
+          if (didTimeout || isAbortError(jsonErr)) {
+            shouldRetry = true;
+            lastAttemptError = new TwitchGqlError(
+              `Twitch GQL request timed out after ${timeoutMs}ms.`,
+              "error"
+            );
+          } else {
+            throw new TwitchGqlError(
+              "Twitch GQL returned invalid JSON.",
+              "error"
+            );
+          }
+        }
+      }
+    } catch (err) {
+      if (err instanceof TwitchGqlError) {
+        throw err;
+      }
+      shouldRetry = true;
+      if (didTimeout || isAbortError(err)) {
+        lastAttemptError = new TwitchGqlError(
+          `Twitch GQL request timed out after ${timeoutMs}ms.`,
+          "error"
+        );
+      } else {
+        const detail = err instanceof Error ? err.message : String(err);
+        lastAttemptError = new TwitchGqlError(
+          `Network error contacting Twitch GQL: ${detail}`,
+          "error"
+        );
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (shouldRetry && attempt < maxRetries) {
+      const delayMs =
+        retryDelayOverrideMs ??
+        Math.min(retryDelayMs * 2 ** attempt, MAX_RETRY_AFTER_MS);
+      await sleep(delayMs);
+      continue;
+    }
+
+    throw (
+      lastAttemptError ??
+      new TwitchGqlError("Twitch GQL request failed.", "error")
+    );
   }
 
   if (!Array.isArray(payload) || payload.length < operations.length) {
@@ -813,12 +956,13 @@ function validateStage1Envelope(
 
 /**
  * Fetches active Twitch Drops campaigns and user inventory via a 2-stage
- * batched GraphQL flow without opening a browser tab.
+ * batched GraphQL flow with diagnostics for partial Stage 2 failures.
  */
-export async function fetchActiveCampaignsAndInventory(
+export async function fetchCampaignsWithDiagnostics(
   authToken: string,
-  fetchImpl: typeof fetch = fetch
-): Promise<CampaignSnapshot[]> {
+  fetchImpl: typeof fetch = fetch,
+  options: GqlFetchOptions = {}
+): Promise<GqlFetchResult> {
   const token = authToken.trim();
   if (!token) {
     throw new TwitchGqlError("Not logged in to Twitch.", "logged_out");
@@ -837,7 +981,8 @@ export async function fetchActiveCampaignsAndInventory(
       }
     ],
     token,
-    fetchImpl
+    fetchImpl,
+    options
   );
 
   const dashboardData = validateStage1Envelope(
@@ -885,32 +1030,110 @@ export async function fetchActiveCampaignsAndInventory(
     (id) => !expandedIds.has(id)
   );
 
+  const unexpandedFailedIds = new Set<string>();
   const detailsResponses: GqlResponseEnvelope[] = [];
-  for (let i = 0; i < unexpandedActiveIds.length; i += DETAILS_BATCH_SIZE) {
-    const chunk = unexpandedActiveIds.slice(i, i + DETAILS_BATCH_SIZE);
-    const operations: GqlOperation[] = chunk.map((dropID) => ({
-      operationName: "DropCampaignDetails",
-      variables: {
-        dropID,
-        channelLogin: viewerLogin
-      },
-      query: DROP_CAMPAIGN_DETAILS_QUERY
-    }));
+  let missingViewerLogin = false;
 
-    try {
-      const batchEnvelopes = await executeGqlBatch(operations, token, fetchImpl);
-      for (const envelope of batchEnvelopes) {
-        if (isRecord(envelope.data)) {
-          detailsResponses.push(envelope);
+  if (unexpandedActiveIds.length > 0 && !viewerLogin) {
+    missingViewerLogin = true;
+    for (const id of unexpandedActiveIds) {
+      unexpandedFailedIds.add(id);
+    }
+  } else {
+    for (let i = 0; i < unexpandedActiveIds.length; i += DETAILS_BATCH_SIZE) {
+      const chunk = unexpandedActiveIds.slice(i, i + DETAILS_BATCH_SIZE);
+      const operations: GqlOperation[] = chunk.map((dropID) => ({
+        operationName: "DropCampaignDetails",
+        variables: {
+          dropID,
+          channelLogin: viewerLogin
+        },
+        query: DROP_CAMPAIGN_DETAILS_QUERY
+      }));
+
+      try {
+        const batchEnvelopes = await executeGqlBatch(
+          operations,
+          token,
+          fetchImpl,
+          options
+        );
+        for (let idx = 0; idx < chunk.length; idx += 1) {
+          const dropId = chunk[idx];
+          const envelope = batchEnvelopes[idx];
+          if (!envelope) {
+            unexpandedFailedIds.add(dropId);
+            continue;
+          }
+
+          const errorMessages = getGqlErrorMessages(envelope);
+          const data = isRecord(envelope.data) ? envelope.data : null;
+          const user = data && isRecord(data.user) ? data.user : null;
+          const dropCampaign =
+            user && isRecord(user.dropCampaign) ? user.dropCampaign : null;
+
+          if (errorMessages.length > 0 || !dropCampaign) {
+            unexpandedFailedIds.add(dropId);
+          }
+
+          if (data) {
+            detailsResponses.push(envelope);
+          }
+        }
+      } catch (err) {
+        if (err instanceof TwitchGqlError && err.authState === "logged_out") {
+          throw err;
+        }
+        for (const dropId of chunk) {
+          unexpandedFailedIds.add(dropId);
         }
       }
-    } catch (err) {
-      if (err instanceof TwitchGqlError && err.authState === "logged_out") {
-        throw err;
-      }
-      // Preserve Stage 1 + Inventory campaigns if Stage 2 fails (e.g., integrity check).
     }
   }
 
-  return parseGqlResponses(dashboardEnvelope, inventoryEnvelope, detailsResponses);
+  const campaigns = parseGqlResponses(
+    dashboardEnvelope,
+    inventoryEnvelope,
+    detailsResponses
+  );
+
+  for (const campaign of campaigns) {
+    if (
+      unexpandedFailedIds.has(campaign.id) &&
+      campaign.watchDrops.length === 0
+    ) {
+      campaign.detailsUnavailable = true;
+    }
+  }
+
+  const partialFailure = unexpandedFailedIds.size > 0;
+  let warningMessage: string | undefined;
+  if (partialFailure) {
+    warningMessage = missingViewerLogin
+      ? "Viewer login unavailable; some campaign drop details could not be loaded."
+      : "Some campaign drop details could not be loaded.";
+  }
+
+  return {
+    campaigns,
+    partialFailure,
+    ...(warningMessage ? { warningMessage } : {})
+  };
+}
+
+/**
+ * Fetches active Twitch Drops campaigns and user inventory via a 2-stage
+ * batched GraphQL flow without opening a browser tab.
+ */
+export async function fetchActiveCampaignsAndInventory(
+  authToken: string,
+  fetchImpl: typeof fetch = fetch,
+  options: GqlFetchOptions = {}
+): Promise<CampaignSnapshot[]> {
+  const result = await fetchCampaignsWithDiagnostics(
+    authToken,
+    fetchImpl,
+    options
+  );
+  return result.campaigns;
 }

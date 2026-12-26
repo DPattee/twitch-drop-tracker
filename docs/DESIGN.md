@@ -137,6 +137,8 @@ export interface CampaignSnapshot {
   watchDrops: WatchDropStatus[];
   /** Informational count of excluded sub-only / event-based drops. */
   ignoredSubDropCount: number;
+  /** True when Stage 2 failed to load drop details for an unexpanded active campaign. */
+  detailsUnavailable?: boolean;
 }
 
 export interface EvaluatedCampaign {
@@ -164,6 +166,10 @@ export interface CampaignCache {
   source: "gql" | "dom";
   authState: "authenticated" | "logged_out" | "error";
   errorMessage?: string;
+  partialFailure?: boolean;
+  warningMessage?: string;
+  lastAttemptedAt?: number;
+  lastErrorAt?: number;
   campaigns: CampaignSnapshot[];
 }
 
@@ -232,14 +238,21 @@ Legacy `v0.1.0` keys to migrate (and leave readable or remove after successful w
   - `Client-Id: kimne78kx3ncx6brgo4mv6wki5h1ko` (Twitch's public web client ID)
   - `Authorization: OAuth <auth-token>` (from `chrome.cookies.get({ url: "https://www.twitch.tv", name: "auth-token" })`)
   - `Content-Type: application/json`
+- **Timeout & bounded retries:**
+  - Every `fetch` request is guarded by an `AbortController` timeout (`DEFAULT_GQL_TIMEOUT_MS = 15_000`).
+  - Transient failures (`HTTP 429`, `HTTP 5xx`, network errors, and timeouts/`AbortError`) are retried up to `MAX_GQL_RETRIES = 2` times using `Retry-After` (seconds or HTTP-date, clamped to `30_000` ms) when present, or exponential backoff (`500ms * 2^attempt`).
+  - `HTTP 401` and `logged_out` errors fail immediately without retries.
 - **Stage 1 (single batched POST of 2 operations):**
-  1. `ViewerDropsDashboard` — active campaigns list (id, name, status, game `{ id, name, slug, boxArtURL }`, `startAt`, `endAt`, `owner`, `self`).
+  1. `ViewerDropsDashboard` — active campaigns list (id, name, status, game `{ id, name, slug, boxArtURL }`, `startAt`, `endAt`, `owner`, `self`) and `currentUser.login`.
   2. `Inventory` — `currentUser.inventory { dropCampaignsInProgress { ... timeBasedDrops ... } gameEventDrops { id, lastAwardedAt } }`.
 - **Stage 2 (batched POSTs of up to 25 operations per request):**
-  - For every `ACTIVE` campaign in Stage 1 that is **not** already fully expanded in `dropCampaignsInProgress`, request `DropCampaignDetails` (`channelLogin` / `dropID`) to retrieve its complete `timeBasedDrops` and `eventBasedDrops` definitions.
-- **Error classification:**
+  - For every `ACTIVE` campaign in Stage 1 that is **not** already fully expanded in `dropCampaignsInProgress` or `ViewerDropsDashboard`, request `DropCampaignDetails` (`channelLogin` / `dropID`) to retrieve its complete `timeBasedDrops` and `eventBasedDrops` definitions.
+  - **Missing `viewerLogin` guard:** If `currentUser.login` is absent/empty while unexpanded active campaigns exist, Stage 2 network requests are skipped and affected campaigns are flagged `detailsUnavailable: true` with `partialFailure: true` on `CampaignCache`.
+  - **Partial Stage 2 failure tracking:** Non-auth Stage 2 batch failures or per-campaign envelope errors/`null` `dropCampaign` results preserve Stage 1 campaigns while marking affected unexpanded campaigns `detailsUnavailable: true` and setting `partialFailure: true` + `warningMessage` on `CampaignCache` (surfaced as `.banner.warning` in the popup).
+- **Error classification & cache lifecycle:**
   - Missing `auth-token` cookie, HTTP `401`, or GQL error message indicating unauthenticated/invalid token → `authState: "logged_out"`.
-  - Network failure, non-2xx (non-401), invalid JSON, or missing expected root shapes → `authState: "error"` with human-readable `errorMessage`.
+  - Network failure, timeout, non-2xx (non-401), invalid JSON, or missing expected root shapes → `authState: "error"` with human-readable `errorMessage`, **preserving the prior successful `fetchedAt`** (and prior `campaigns`) while recording `lastAttemptedAt` and `lastErrorAt`.
+  - **`chrome.cookies.onChanged` invalidation:** Watches `auth-token` on `twitch.tv` / `*.twitch.tv` (ignoring transient `cause === "overwrite"` removal events) to clear cached user progress on logout and invalidate + trigger a fresh scan on login/account switch without ever logging or persisting the cookie value.
 
 ### 2.5 CSS Class & Theme Token Contract (`content.css` & `popup.css`)
 
