@@ -76,7 +76,8 @@
   - **Non-resurrecting metadata backfill & `twitchGameId` deduplication:** Background `backfillGameMetadata` applies updates via `patchExistingGamePreferences`, which re-reads current synced preferences inside `withSyncLock` and skips any key removed while a scan was in flight. When Twitch renames a game sharing an existing `twitchGameId`, `backfillGameMetadata`, `setGamePreference`, `mergeGamePreferences`, and manual add in Options update the single canonical record (removing stale duplicate keys) instead of creating conflicting `followed`/`ignored` entries.
   - **Deterministic JSON import & scan-interval clamping:** `mergeGamePreferences` and JSON backup import deduplicate by `key` and `twitchGameId` using newest-`updatedAt` conflict resolution (imported entries lacking a positive `updatedAt` default to `0` so newer local edits win). `normalizeScanInterval` maps `scanIntervalMinutes` onto `0 | 15 | 30 | 60` (positive values map to the nearest of `15`, `30`, `60`, preventing tiny floats such as `0.001` from snapping to `0` or injecting custom `<option>` elements).
   - **Graceful UI quota/rate-limit handling:** `content.ts` (`.tdt-toast` rendered via `textContent` + immediate re-reconcile) and `options.ts` (`setFeedback` while keeping undo state and UI inputs consistent with storage) catch sync quota and `MAX_WRITE_OPERATIONS_PER_MINUTE` rejections instead of throwing unhandled rejections.
-  - `chrome.storage.local`: `CampaignCache` + `tdt_notified_campaigns` (pruned after 30 days). Never store campaign snapshots or notification maps in `sync`.
+  - `chrome.storage.local`: `CampaignCache` + `tdt_notified_campaigns` (entries older than 30 days are pruned on write unless the campaign is still `ACTIVE` in the latest cache). Never store campaign snapshots or notification maps in `sync`.
+  - Notification lifecycle: enabling `enableNotifications` (`false -> true`) or newly following a game seeds matching currently `ACTIVE` cached campaign IDs into `tdt_notified_campaigns` to prevent burst spam (reconstructing shard unions across changed `tdt_games_*` keys); scans with more than 3 newly discovered campaigns cap output at 2 individual notifications + 1 summary notification (`MAX_NOTIFICATIONS_PER_SCAN = 3`) while marking all discovered IDs notified; `chrome.notifications.onClicked` focuses/opens `/drops/campaigns` even if the campaign is no longer cached and always calls `chrome.notifications.clear(notificationId)`.
   - Legacy `v0.1.0` migration: On first read/install, migrate top-level `enableFiltering` and `enableNotifications` keys into `tdt_settings` if `tdt_settings` is absent.
 - **Permissions & security invariants:**
   - `permissions`: `["storage", "cookies", "alarms", "notifications"]`
@@ -232,7 +233,7 @@ export type RuntimeRequest =
 | `sync` | `tdt_games_meta` | `GamesMeta` | `{ version: 2, shardCount, updatedAt }` |
 | `sync` | `tdt_games_<index>` | `GamePreference[]` | 0-indexed shards; each UTF-8 serialized item `<= 6500` bytes; remove tail shards where `index >= shardCount` |
 | `local` | `tdt_campaign_cache` | `CampaignCache` | Written by service worker on every scan |
-| `local` | `tdt_notified_campaigns` | `Record<string, number>` | `campaignId -> notifiedAtMs`; entries older than 30 days are pruned on write |
+| `local` | `tdt_notified_campaigns` | `Record<string, number>` | `campaignId -> notifiedAtMs`; entries older than 30 days are pruned on write unless the campaign is still `ACTIVE` in the latest cache |
 
 Legacy `v0.1.0` keys to migrate (and leave readable or remove after successful write):
 - `enableFiltering` (boolean)
@@ -407,9 +408,9 @@ Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
     - Backfills missing `twitchGameId` / `slug` on matched `GamePreference` records.
     - Saves `CampaignCache` to `chrome.storage.local`.
     - Updates `chrome.action.setBadgeText` & `setBadgeBackgroundColor` using the **campaign-based** badge count (active followed *campaigns* with `hasUncollected === true`, not deduplicated by game; `#ffb300` amber if `hasExpiring`, `#9147ff` purple otherwise, empty string when `count === 0`).
-    - When `enableNotifications === true`, creates one-time `chrome.notifications.create` per newly discovered active followed campaign with `hasUncollected === true`, recording its ID in `tdt_notified_campaigns`.
+    - When `enableNotifications === true`, creates one-time `chrome.notifications.create` notifications for newly discovered active followed campaigns with `hasUncollected === true` (capped at `MAX_NOTIFICATIONS_PER_SCAN = 3`, batching `> 3` into 2 individual + 1 summary notification), recording all discovered IDs in `tdt_notified_campaigns` and retaining active campaign IDs past 30 days.
     - Sends `CAMPAIGN_DATA_UPDATED` to open `https://www.twitch.tv/drops/campaigns*` tabs (ignoring tabs without a listening receiver).
-  - `chrome.notifications.onClicked`: focuses/opens `/drops/campaigns` scrolled to that campaign's game.
+  - `chrome.notifications.onClicked`: focuses/opens `/drops/campaigns` (scrolled to that campaign's game when present in cache, or `/drops/campaigns` as fallback) and always calls `chrome.notifications.clear(notificationId)`.
   - Handles `REFRESH_CAMPAIGNS`, `FOCUS_OR_OPEN_CAMPAIGNS` (reuses an existing `/drops/campaigns` tab when present and sends `SCROLL_TO_GAME`, or creates a new tab with `#tdt-game=<encodedKey>&tdt-campaign=<encodedCampaignId>` when `campaignId` is provided), and `OPEN_SETTINGS`.
   - Reacts to `chrome.storage.onChanged` to immediately update badge and alarm schedule when preferences/settings change.
 - **Exit Gate Commands:**

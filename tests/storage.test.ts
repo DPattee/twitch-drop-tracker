@@ -660,6 +660,36 @@ describe("chrome.storage wrapper", () => {
     expect(syncArea._raw.has(NOTIFIED_CAMPAIGNS_KEY)).toBe(false);
   });
 
+  it("retains >30-day notified entries present in activeCampaignIds while pruning inactive expired entries", async () => {
+    const baseNow = 1_700_000_000_000;
+    const laterNow = baseNow + NOTIFIED_TTL_MS + 1000;
+    const freshTimestamp = laterNow - 500;
+
+    localArea._raw.set(NOTIFIED_CAMPAIGNS_KEY, {
+      "long-active": baseNow,
+      "ended-old": baseNow,
+      "fresh-campaign": freshTimestamp
+    });
+
+    const retained = await getNotifiedCampaignIds(laterNow, ["long-active"]);
+    expect(retained).toEqual({
+      "long-active": baseNow,
+      "fresh-campaign": freshTimestamp
+    });
+
+    const updated = await markCampaignsNotified(
+      ["new-campaign"],
+      laterNow,
+      ["long-active"]
+    );
+    expect(updated).toEqual({
+      "long-active": baseNow,
+      "fresh-campaign": freshTimestamp,
+      "new-campaign": laterNow
+    });
+    expect(localArea._raw.get(NOTIFIED_CAMPAIGNS_KEY)).toEqual(updated);
+  });
+
   it("subscribes and unsubscribes via onStorageChanged", async () => {
     const received: Array<{ area: string; keys: string[] }> = [];
     const unsubscribe = onStorageChanged((changes, areaName) => {

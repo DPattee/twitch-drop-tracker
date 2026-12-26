@@ -842,15 +842,17 @@ export async function saveCampaignCache(cache: CampaignCache): Promise<void> {
   await chrome.storage.local.set({ [CAMPAIGN_CACHE_KEY]: cache });
 }
 
-function pruneNotifiedMap(
+export function pruneNotifiedMap(
   raw: unknown,
-  nowMs: number
+  nowMs: number,
+  activeCampaignIds?: Iterable<string>
 ): Record<string, number> {
   const pruned: Record<string, number> = {};
   if (!raw || typeof raw !== "object") {
     return pruned;
   }
 
+  const activeSet = activeCampaignIds ? new Set(activeCampaignIds) : null;
   const cutoff = nowMs - NOTIFIED_TTL_MS;
   for (const [campaignId, notifiedAt] of Object.entries(
     raw as Record<string, unknown>
@@ -858,7 +860,7 @@ function pruneNotifiedMap(
     if (
       typeof notifiedAt === "number" &&
       Number.isFinite(notifiedAt) &&
-      notifiedAt >= cutoff
+      (notifiedAt >= cutoff || Boolean(activeSet?.has(campaignId)))
     ) {
       pruned[campaignId] = notifiedAt;
     }
@@ -867,17 +869,23 @@ function pruneNotifiedMap(
 }
 
 export async function getNotifiedCampaignIds(
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  activeCampaignIds?: Iterable<string>
 ): Promise<Record<string, number>> {
   const stored = await chrome.storage.local.get(NOTIFIED_CAMPAIGNS_KEY);
-  return pruneNotifiedMap(stored[NOTIFIED_CAMPAIGNS_KEY], nowMs);
+  return pruneNotifiedMap(
+    stored[NOTIFIED_CAMPAIGNS_KEY],
+    nowMs,
+    activeCampaignIds
+  );
 }
 
 export async function markCampaignsNotified(
   ids: string[],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  activeCampaignIds?: Iterable<string>
 ): Promise<Record<string, number>> {
-  const current = await getNotifiedCampaignIds(nowMs);
+  const current = await getNotifiedCampaignIds(nowMs, activeCampaignIds);
   for (const id of ids) {
     if (id) {
       current[id] = nowMs;

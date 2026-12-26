@@ -9,7 +9,7 @@ import {
   setGamePreference
 } from "../src/shared/storage";
 import type { RuntimeRequest } from "../src/shared/messages";
-import type { CampaignCache, GamePreference } from "../src/shared/types";
+import type { CampaignCache, CampaignSnapshot, GamePreference } from "../src/shared/types";
 
 type StorageChangeListener = (
   changes: Record<string, chrome.storage.StorageChange>,
@@ -881,5 +881,411 @@ describe("background deep-link handling", () => {
       campaignId: "camp-123"
     });
     expect(harness.tabsCreate).not.toHaveBeenCalled();
+  });
+});
+
+function makeCampaignSnapshot(
+  id: string,
+  gameId: string,
+  gameName: string,
+  options: {
+    status?: "ACTIVE" | "UPCOMING" | "EXPIRED";
+    collected?: boolean;
+  } = {}
+): CampaignSnapshot {
+  const status = options.status ?? "ACTIVE";
+  const collected = options.collected ?? false;
+  return {
+    id,
+    name: `${gameName} Drops`,
+    status,
+    gameId,
+    gameKey: gameName.toLowerCase(),
+    gameName,
+    gameSlug: gameName.toLowerCase().replace(/\s+/g, "-"),
+    startAt: "2026-12-01T00:00:00.000Z",
+    endAt: "2099-12-31T23:59:59.000Z",
+    watchDrops: [
+      {
+        id: `${id}-drop-1`,
+        name: "Reward",
+        requiredMinutesWatched: 60,
+        currentMinutesWatched: collected ? 60 : 0,
+        isClaimed: collected,
+        isCollected: collected
+      }
+    ],
+    ignoredSubDropCount: 0
+  };
+}
+
+function mockGqlStage1Response(campaigns: CampaignSnapshot[]): Response {
+  const dashboardEnvelope = {
+    data: {
+      currentUser: {
+        id: "user-1",
+        login: "viewer",
+        dropCampaigns: campaigns.map((c) => ({
+          id: c.id,
+          name: c.name,
+          status: c.status,
+          startAt: c.startAt,
+          endAt: c.endAt,
+          game: {
+            id: c.gameId,
+            name: c.gameName,
+            slug: c.gameSlug ?? c.gameKey
+          },
+          timeBasedDrops: c.watchDrops.map((d) => ({
+            id: d.id,
+            name: d.name,
+            requiredMinutesWatched: d.requiredMinutesWatched,
+            self: {
+              currentMinutesWatched: d.currentMinutesWatched,
+              isClaimed: d.isClaimed
+            }
+          })),
+          eventBasedDrops: []
+        }))
+      }
+    }
+  };
+
+  const inventoryEnvelope = {
+    data: {
+      currentUser: {
+        id: "user-1",
+        inventory: {
+          dropCampaignsInProgress: [],
+          gameEventDrops: []
+        }
+      }
+    }
+  };
+
+  return new Response(JSON.stringify([dashboardEnvelope, inventoryEnvelope]), {
+    status: 200,
+    headers: { "Content-Type": "application/json" }
+  });
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe("background service worker notifications", () => {
+  let storageListeners: Set<StorageChangeListener>;
+  let syncArea: ReturnType<typeof createMockStorageArea>;
+  let localArea: ReturnType<typeof createMockStorageArea>;
+  let notificationClickListeners: Array<(notificationId: string) => void>;
+  let chromeMock: {
+    storage: {
+      sync: ReturnType<typeof createMockStorageArea>;
+      local: ReturnType<typeof createMockStorageArea>;
+      onChanged: {
+        addListener: ReturnType<typeof vi.fn>;
+        removeListener: ReturnType<typeof vi.fn>;
+      };
+    };
+    runtime: {
+      onInstalled: { addListener: ReturnType<typeof vi.fn> };
+      onStartup: { addListener: ReturnType<typeof vi.fn> };
+      onMessage: { addListener: ReturnType<typeof vi.fn> };
+      openOptionsPage: ReturnType<typeof vi.fn>;
+    };
+    alarms: {
+      onAlarm: { addListener: ReturnType<typeof vi.fn> };
+      create: ReturnType<typeof vi.fn>;
+      clear: ReturnType<typeof vi.fn>;
+    };
+    notifications: {
+      onClicked: { addListener: ReturnType<typeof vi.fn> };
+      create: ReturnType<typeof vi.fn>;
+      clear: ReturnType<typeof vi.fn>;
+    };
+    action: {
+      setBadgeText: ReturnType<typeof vi.fn>;
+      setBadgeBackgroundColor: ReturnType<typeof vi.fn>;
+    };
+    cookies: {
+      get: ReturnType<typeof vi.fn>;
+      onChanged: { addListener: ReturnType<typeof vi.fn> };
+    };
+    tabs: {
+      query: ReturnType<typeof vi.fn>;
+      update: ReturnType<typeof vi.fn>;
+      create: ReturnType<typeof vi.fn>;
+      sendMessage: ReturnType<typeof vi.fn>;
+    };
+    windows: {
+      update: ReturnType<typeof vi.fn>;
+    };
+  };
+
+  let storage: typeof import("../src/shared/storage");
+  let background: typeof import("../src/background/background");
+
+  beforeEach(async () => {
+    vi.resetModules();
+
+    storageListeners = new Set();
+    syncArea = createMockStorageArea("sync", storageListeners);
+    localArea = createMockStorageArea("local", storageListeners);
+    notificationClickListeners = [];
+
+    chromeMock = {
+      storage: {
+        sync: syncArea,
+        local: localArea,
+        onChanged: {
+          addListener: vi.fn((cb: StorageChangeListener) =>
+            storageListeners.add(cb)
+          ),
+          removeListener: vi.fn((cb: StorageChangeListener) =>
+            storageListeners.delete(cb)
+          )
+        }
+      },
+      runtime: {
+        onInstalled: { addListener: vi.fn() },
+        onStartup: { addListener: vi.fn() },
+        onMessage: { addListener: vi.fn() },
+        openOptionsPage: vi.fn()
+      },
+      alarms: {
+        onAlarm: { addListener: vi.fn() },
+        create: vi.fn(async () => undefined),
+        clear: vi.fn(async () => true)
+      },
+      notifications: {
+        onClicked: {
+          addListener: vi.fn((cb: (notificationId: string) => void) => {
+            notificationClickListeners.push(cb);
+          })
+        },
+        create: vi.fn(async (id: string) => id),
+        clear: vi.fn(async () => true)
+      },
+      action: {
+        setBadgeText: vi.fn(async () => undefined),
+        setBadgeBackgroundColor: vi.fn(async () => undefined)
+      },
+      cookies: {
+        get: vi.fn(async () => ({ value: "mock-oauth-token" })),
+        onChanged: { addListener: vi.fn() }
+      },
+      tabs: {
+        query: vi.fn(async () => []),
+        update: vi.fn(async () => undefined),
+        create: vi.fn(async () => ({ id: 99 })),
+        sendMessage: vi.fn(async () => undefined)
+      },
+      windows: {
+        update: vi.fn(async () => undefined)
+      }
+    };
+
+    vi.stubGlobal("chrome", chromeMock);
+
+    storage = await import("../src/shared/storage");
+    background = await import("../src/background/background");
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("caps >3 newly discovered active campaigns to 2 individual + 1 summary notification and marks all IDs notified", async () => {
+    const games: GamePreference[] = [
+      { key: "game one", displayName: "Game One", status: "followed", twitchGameId: "g1", updatedAt: 1 },
+      { key: "game two", displayName: "Game Two", status: "followed", twitchGameId: "g2", updatedAt: 1 },
+      { key: "game three", displayName: "Game Three", status: "followed", twitchGameId: "g3", updatedAt: 1 },
+      { key: "game four", displayName: "Game Four", status: "followed", twitchGameId: "g4", updatedAt: 1 }
+    ];
+    await storage.replaceAllGamePreferences(games);
+    await storage.saveSettings({ enableNotifications: true });
+
+    const campaigns = [
+      makeCampaignSnapshot("c1", "g1", "Game One"),
+      makeCampaignSnapshot("c2", "g2", "Game Two"),
+      makeCampaignSnapshot("c3", "g3", "Game Three"),
+      makeCampaignSnapshot("c4", "g4", "Game Four")
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => mockGqlStage1Response(campaigns))
+    );
+
+    await background.runCampaignScan("manual");
+
+    expect(chromeMock.notifications.create).toHaveBeenCalledTimes(3);
+    expect(chromeMock.notifications.create).toHaveBeenNthCalledWith(
+      1,
+      "c1",
+      expect.objectContaining({ title: "Active Twitch Drop: Game One" })
+    );
+    expect(chromeMock.notifications.create).toHaveBeenNthCalledWith(
+      2,
+      "c2",
+      expect.objectContaining({ title: "Active Twitch Drop: Game Two" })
+    );
+    expect(chromeMock.notifications.create).toHaveBeenNthCalledWith(
+      3,
+      expect.stringMatching(/^tdt-batch-\d+$/),
+      expect.objectContaining({
+        title: "2 more active Twitch Drops",
+        message: "Game Three, Game Four"
+      })
+    );
+
+    const notified = await storage.getNotifiedCampaignIds();
+    expect(Object.keys(notified).sort()).toEqual(["c1", "c2", "c3", "c4"]);
+
+    // Subsequent scan should not re-notify any of the 4 campaigns.
+    chromeMock.notifications.create.mockClear();
+    await background.runCampaignScan("manual");
+    expect(chromeMock.notifications.create).not.toHaveBeenCalled();
+  });
+
+  it("seeds currently active cached campaigns when enableNotifications toggles false -> true without bursting on next scan", async () => {
+    const games: GamePreference[] = [
+      { key: "valorant", displayName: "VALORANT", status: "followed", twitchGameId: "g1", updatedAt: 1 },
+      { key: "rust", displayName: "Rust", status: "followed", twitchGameId: "g2", updatedAt: 1 }
+    ];
+    await storage.replaceAllGamePreferences(games);
+
+    const activeCampaigns = [
+      makeCampaignSnapshot("c1", "g1", "VALORANT"),
+      makeCampaignSnapshot("c2", "g2", "Rust")
+    ];
+    const cache: CampaignCache = {
+      fetchedAt: Date.now(),
+      source: "gql",
+      authState: "authenticated",
+      campaigns: activeCampaigns
+    };
+    await storage.saveCampaignCache(cache);
+    await storage.saveSettings({ enableNotifications: false });
+
+    await storage.saveSettings({ enableNotifications: true });
+
+    await vi.waitFor(async () => {
+      const notified = await storage.getNotifiedCampaignIds();
+      expect(Object.keys(notified).sort()).toEqual(["c1", "c2"]);
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => mockGqlStage1Response(activeCampaigns))
+    );
+
+    await background.runCampaignScan("manual");
+    expect(chromeMock.notifications.create).not.toHaveBeenCalled();
+  });
+
+  it("seeds active cached campaigns for a newly followed game and ignores shard-boundary shifts of already-followed games", async () => {
+    const cacheCampaigns = [
+      makeCampaignSnapshot("camp-alpha", "g-alpha", "Alpha"),
+      makeCampaignSnapshot("camp-beta", "g-beta", "Beta")
+    ];
+    await storage.saveCampaignCache({
+      fetchedAt: Date.now(),
+      source: "gql",
+      authState: "authenticated",
+      campaigns: cacheCampaigns
+    });
+    await storage.saveSettings({ enableNotifications: true });
+
+    // 1. Newly following Beta via tdt_games_* shard change seeds camp-beta.
+    await storage.setGamePreference({
+      key: "beta",
+      displayName: "Beta",
+      status: "followed",
+      twitchGameId: "g-beta",
+      updatedAt: 100
+    });
+
+    await vi.waitFor(async () => {
+      const notified = await storage.getNotifiedCampaignIds();
+      expect(notified["camp-beta"]).toEqual(expect.any(Number));
+    });
+
+    // 2. Clear notified map, then simulate a shard-boundary shift where already-followed
+    // Alpha moves from tdt_games_0 to tdt_games_1 (must NOT be treated as newly followed).
+    localArea._raw.delete(storage.NOTIFIED_CAMPAIGNS_KEY);
+
+    const alphaPref: GamePreference = {
+      key: "alpha",
+      displayName: "Alpha",
+      status: "followed",
+      twitchGameId: "g-alpha",
+      updatedAt: 100
+    };
+    const spacerPref: GamePreference = {
+      key: "000-spacer",
+      displayName: "000 Spacer",
+      status: "ignored",
+      twitchGameId: "g-spacer",
+      updatedAt: 101
+    };
+
+    for (const listener of storageListeners) {
+      listener(
+        {
+          [`${storage.GAMES_SHARD_PREFIX}0`]: {
+            oldValue: [alphaPref],
+            newValue: [spacerPref]
+          },
+          [`${storage.GAMES_SHARD_PREFIX}1`]: {
+            oldValue: undefined,
+            newValue: [alphaPref]
+          }
+        },
+        "sync"
+      );
+    }
+
+    await flushMicrotasks();
+
+    const notifiedAfterShift = await storage.getNotifiedCampaignIds();
+    expect(notifiedAfterShift["camp-alpha"]).toBeUndefined();
+  });
+
+  it("handles notifications.onClicked for cached, missing, and batch IDs with /drops/campaigns fallback and always clears notification", async () => {
+    await storage.saveCampaignCache({
+      fetchedAt: Date.now(),
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [makeCampaignSnapshot("camp-1", "g1", "VALORANT")]
+    });
+
+    expect(notificationClickListeners.length).toBe(1);
+    const onClicked = notificationClickListeners[0];
+
+    // Cached campaign ID -> opens deep-linked /drops/campaigns#tdt-game=... and clears notification
+    onClicked("camp-1");
+    await vi.waitFor(() => {
+      expect(chromeMock.notifications.clear).toHaveBeenCalledWith("camp-1");
+    });
+    expect(chromeMock.tabs.create).toHaveBeenCalledWith({
+      url: "https://www.twitch.tv/drops/campaigns#tdt-game=valorant"
+    });
+
+    chromeMock.tabs.create.mockClear();
+    chromeMock.notifications.clear.mockClear();
+
+    // Missing / batch notification ID -> falls back to /drops/campaigns and still clears notification
+    onClicked("tdt-batch-1700000000000");
+    await vi.waitFor(() => {
+      expect(chromeMock.notifications.clear).toHaveBeenCalledWith(
+        "tdt-batch-1700000000000"
+      );
+    });
+    expect(chromeMock.tabs.create).toHaveBeenCalledWith({
+      url: "https://www.twitch.tv/drops/campaigns"
+    });
   });
 });
