@@ -104,10 +104,11 @@ body {
 
 .icon-btn:focus-visible,
 .page-toggle-btn:focus-visible,
-.campaign-card:focus-visible,
+.campaign-card-trigger:focus-visible,
 .watch-btn:focus-visible,
 .primary-btn:focus-visible,
-.banner-link:focus-visible {
+.banner-link:focus-visible,
+.inventory-link:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -293,6 +294,27 @@ body {
   gap: 8px;
 }
 
+.section-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inventory-link {
+  color: #c8a2ff;
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+  border-radius: 4px;
+  transition: color 0.12s ease;
+}
+
+.inventory-link:hover {
+  color: #e4ccff;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 .section-label {
   font-size: 11px;
   font-weight: 600;
@@ -336,7 +358,6 @@ body {
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 7px;
-  cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease, opacity 0.15s ease,
     filter 0.15s ease;
 }
@@ -346,12 +367,28 @@ body {
   border-color: #555562;
 }
 
-.campaign-card-main {
+.campaign-card-trigger {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 3px;
   min-width: 0;
   flex: 1;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+
+.campaign-card-trigger .campaign-game,
+.campaign-card-trigger .campaign-name {
+  width: 100%;
 }
 
 .campaign-game {
@@ -479,6 +516,12 @@ body {
   border-color: rgba(46, 204, 113, 0.45);
 }
 
+.tdt-pill-claim {
+  color: #8be9fd;
+  background: rgba(0, 184, 217, 0.18);
+  border-color: rgba(0, 184, 217, 0.55);
+}
+
 .tdt-pill-hidden {
   color: #adadb8;
   background: rgba(173, 173, 184, 0.14);
@@ -539,4 +582,20 @@ body {
 
 .primary-btn:hover {
   background: var(--accent-hover);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinning {
+    animation: none;
+  }
+
+  .icon-btn,
+  .page-toggle-btn,
+  .campaign-card,
+  .campaign-card-trigger,
+  .watch-btn,
+  .primary-btn,
+  .inventory-link {
+    transition: none;
+  }
 }

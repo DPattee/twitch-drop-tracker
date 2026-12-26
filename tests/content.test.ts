@@ -10,6 +10,7 @@ import {
 } from "../src/shared/storage";
 import type {
   CampaignCache,
+  ExtensionSettings,
   CampaignSnapshot,
   GamePreference
 } from "../src/shared/types";
@@ -1799,5 +1800,344 @@ describe("content deep-link lifecycle and multi-campaign disambiguation", () => 
     })) as { tempShowHidden: boolean; tempOnlyFollowed: boolean };
     expect(status.tempOnlyFollowed).toBe(false);
     expect(status.tempShowHidden).toBe(false);
+  });
+});
+
+type SiblingChangeListener = (
+  changes: Record<string, chrome.storage.StorageChange>,
+  areaName: string
+) => void;
+
+type SiblingRuntimeMessageListener = (
+  message: unknown,
+  sender: chrome.runtime.MessageSender,
+  sendResponse: (response?: unknown) => void
+) => boolean | void;
+
+function cloneSiblingValue<T>(value: T): T {
+  return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
+}
+
+function createSiblingChromeMock(options?: {
+  settings?: ExtensionSettings;
+  prefs?: GamePreference[];
+  cache?: CampaignCache | null;
+}) {
+  const storageListeners = new Set<SiblingChangeListener>();
+  const messageListeners = new Set<SiblingRuntimeMessageListener>();
+  const syncStore = new Map<string, unknown>();
+  const localStore = new Map<string, unknown>();
+
+  if (options?.settings) {
+    syncStore.set(SETTINGS_KEY, cloneSiblingValue(options.settings));
+  }
+  if (options?.prefs && options.prefs.length > 0) {
+    const shards = packShards(options.prefs);
+    syncStore.set(GAMES_META_KEY, {
+      version: 2,
+      shardCount: shards.length,
+      updatedAt: Date.now()
+    });
+    shards.forEach((shard, idx) => {
+      syncStore.set(`${GAMES_SHARD_PREFIX}${idx}`, cloneSiblingValue(shard));
+    });
+  }
+  if (options?.cache) {
+    localStore.set(CAMPAIGN_CACHE_KEY, cloneSiblingValue(options.cache));
+  }
+
+  function makeArea(store: Map<string, unknown>, areaName: "sync" | "local") {
+    return {
+      get: vi.fn(
+        async (
+          keys?: string | string[] | Record<string, unknown> | null
+        ): Promise<Record<string, unknown>> => {
+          const result: Record<string, unknown> = {};
+          if (keys === undefined || keys === null) {
+            for (const [k, v] of store.entries()) {
+              result[k] = cloneSiblingValue(v);
+            }
+            return result;
+          }
+          if (typeof keys === "string") {
+            if (store.has(keys)) {
+              result[keys] = cloneSiblingValue(store.get(keys));
+            }
+            return result;
+          }
+          if (Array.isArray(keys)) {
+            for (const k of keys) {
+              if (store.has(k)) {
+                result[k] = cloneSiblingValue(store.get(k));
+              }
+            }
+            return result;
+          }
+          for (const [k, fallback] of Object.entries(keys)) {
+            result[k] = store.has(k) ? cloneSiblingValue(store.get(k)) : fallback;
+          }
+          return result;
+        }
+      ),
+      set: vi.fn(async (items: Record<string, unknown>): Promise<void> => {
+        const changes: Record<string, chrome.storage.StorageChange> = {};
+        for (const [k, v] of Object.entries(items)) {
+          const oldValue = store.has(k) ? cloneSiblingValue(store.get(k)) : undefined;
+          store.set(k, cloneSiblingValue(v));
+          changes[k] = { oldValue, newValue: cloneSiblingValue(v) };
+        }
+        for (const listener of storageListeners) {
+          listener(changes, areaName);
+        }
+      }),
+      remove: vi.fn(async (keys: string | string[]): Promise<void> => {
+        const keyList = Array.isArray(keys) ? keys : [keys];
+        const changes: Record<string, chrome.storage.StorageChange> = {};
+        for (const k of keyList) {
+          if (store.has(k)) {
+            const oldValue = cloneSiblingValue(store.get(k));
+            store.delete(k);
+            changes[k] = { oldValue };
+          }
+        }
+        if (Object.keys(changes).length > 0) {
+          for (const listener of storageListeners) {
+            listener(changes, areaName);
+          }
+        }
+      })
+    };
+  }
+
+  const chromeMock = {
+    storage: {
+      sync: makeArea(syncStore, "sync"),
+      local: makeArea(localStore, "local"),
+      onChanged: {
+        addListener: vi.fn((fn: SiblingChangeListener) => {
+          storageListeners.add(fn);
+        }),
+        removeListener: vi.fn((fn: SiblingChangeListener) => {
+          storageListeners.delete(fn);
+        })
+      }
+    },
+    runtime: {
+      sendMessage: vi.fn(async () => ({ ok: true })),
+      onMessage: {
+        addListener: vi.fn((fn: RuntimeMessageListener) => {
+          messageListeners.add(fn);
+        }),
+        removeListener: vi.fn((fn: RuntimeMessageListener) => {
+          messageListeners.delete(fn);
+        })
+      }
+    }
+  };
+
+  async function dispatchRuntimeMessage(message: unknown): Promise<unknown> {
+    return new Promise((resolve) => {
+      for (const listener of messageListeners) {
+        let responded = false;
+        const sendResponse = (resp?: unknown) => {
+          responded = true;
+          resolve(resp);
+        };
+        const isAsync = listener(
+          message,
+          {} as chrome.runtime.MessageSender,
+          sendResponse
+        );
+        if (!isAsync && !responded) {
+          resolve(undefined);
+        }
+      }
+    });
+  }
+
+  return { chromeMock, dispatchRuntimeMessage };
+}
+
+function makeCampaign(
+  overrides: Partial<CampaignSnapshot> = {}
+): CampaignSnapshot {
+  const now = Date.now();
+  return {
+    id: overrides.id ?? "camp-1",
+    name: overrides.name ?? "Season Drops",
+    status: overrides.status ?? "ACTIVE",
+    gameId: overrides.gameId ?? "g-1",
+    gameKey: overrides.gameKey ?? "valorant",
+    gameName: overrides.gameName ?? "VALORANT",
+    startAt: overrides.startAt ?? new Date(now - 3600_000).toISOString(),
+    endAt: overrides.endAt ?? new Date(now + 96 * 3600_000).toISOString(),
+    watchDrops: overrides.watchDrops ?? [],
+    ignoredSubDropCount: overrides.ignoredSubDropCount ?? 0
+  };
+}
+
+describe("content script sibling controls & orphan pruning", () => {
+  let loadedSiblingContent: typeof import("../src/content/content") | null = null;
+  beforeEach(() => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-25T12:00:00.000Z"));
+    window.history.replaceState(null, "", "/drops/campaigns");
+    document.body.innerHTML = `
+      <main>
+        <div class="tw-list">
+          <button aria-expanded="false" id="btn-rust">
+            <img src="rust.jpg" alt="Rust" />
+            <h3>Rust</h3>
+            <span>Dec 21 - Dec 28, 2026</span>
+          </button>
+          <button aria-expanded="false" id="btn-valorant">
+            <img src="val.jpg" alt="VALORANT" />
+            <h3>VALORANT</h3>
+            <span>Dec 21 - Dec 28, 2026</span>
+          </button>
+        </div>
+      </main>
+    `;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("mirrors .tdt-temp-revealed and .tdt-dimmed onto sibling .tdt-row-controls outside <button> rows", async () => {
+    const now = Date.now();
+    const { chromeMock, dispatchRuntimeMessage } = createSiblingChromeMock({
+      settings: {
+        enableFiltering: true,
+        enableNotifications: false,
+        scanIntervalMinutes: 30
+      },
+      prefs: [
+        {
+          key: "rust",
+          displayName: "Rust",
+          status: "ignored",
+          twitchGameId: "g-rust",
+          updatedAt: now
+        },
+        {
+          key: "valorant",
+          displayName: "VALORANT",
+          status: "followed",
+          twitchGameId: "g-val",
+          updatedAt: now
+        }
+      ],
+      cache: {
+        fetchedAt: now,
+        source: "gql",
+        authState: "authenticated",
+        campaigns: [
+          makeCampaign({
+            id: "camp-val",
+            gameId: "g-val",
+            gameKey: "valorant",
+            gameName: "VALORANT",
+            watchDrops: [
+              {
+                id: "drop-1",
+                name: "Gun Buddy",
+                requiredMinutesWatched: 60,
+                currentMinutesWatched: 60,
+                isClaimed: true,
+                isCollected: true
+              }
+            ]
+          })
+        ]
+      }
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    loadedSiblingContent = await import("../src/content/content");
+    const { reconcilePage } = loadedSiblingContent;
+    await reconcilePage();
+
+    const btnRust = document.getElementById("btn-rust")!;
+    const btnValorant = document.getElementById("btn-valorant")!;
+    const rustControls = document.querySelector<HTMLElement>(
+      '.tdt-row-controls[data-tdt-controls-for="rust"]'
+    )!;
+    const valControls = document.querySelector<HTMLElement>(
+      '.tdt-row-controls[data-tdt-controls-for="valorant"]'
+    )!;
+
+    expect(rustControls).not.toBeNull();
+    expect(valControls).not.toBeNull();
+    expect(btnRust.contains(rustControls)).toBe(false);
+    expect(btnValorant.contains(valControls)).toBe(false);
+
+    // Ignored row & its sibling controls are hidden; collected row & its sibling controls are dimmed.
+    expect(btnRust.classList.contains("tdt-hidden-row")).toBe(true);
+    expect(rustControls.classList.contains("tdt-hidden-row")).toBe(true);
+    expect(rustControls.classList.contains("tdt-temp-revealed")).toBe(false);
+
+    expect(btnValorant.classList.contains("tdt-dimmed")).toBe(true);
+    expect(valControls.classList.contains("tdt-dimmed")).toBe(true);
+
+    // Toggle temporary show hidden -> sibling controls mirror .tdt-temp-revealed
+    const responsePromise = dispatchRuntimeMessage({
+      type: "SET_TEMP_SHOW_HIDDEN",
+      enabled: true
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await responsePromise;
+
+    expect(btnRust.classList.contains("tdt-hidden-row")).toBe(false);
+    expect(btnRust.classList.contains("tdt-temp-revealed")).toBe(true);
+    expect(rustControls.classList.contains("tdt-hidden-row")).toBe(false);
+    expect(rustControls.classList.contains("tdt-temp-revealed")).toBe(true);
+
+    // Dimmed state remains mirrored on collected sibling controls
+    expect(valControls.classList.contains("tdt-dimmed")).toBe(true);
+  });
+
+  it("prunes orphaned sibling .tdt-row-controls when Twitch unmounts rows on reconcile", async () => {
+    const now = Date.now();
+    const { chromeMock } = createSiblingChromeMock({
+      settings: {
+        enableFiltering: false,
+        enableNotifications: false,
+        scanIntervalMinutes: 30
+      },
+      prefs: [],
+      cache: {
+        fetchedAt: now,
+        source: "gql",
+        authState: "authenticated",
+        campaigns: []
+      }
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    loadedSiblingContent = await import("../src/content/content");
+    const { reconcilePage } = loadedSiblingContent;
+    await reconcilePage();
+
+    expect(document.querySelectorAll(".tdt-row-controls")).toHaveLength(2);
+
+    // Simulate Twitch unmounting the Rust <button> row while its sibling controls stay in .tw-list
+    document.getElementById("btn-rust")!.remove();
+
+    await reconcilePage();
+
+    expect(document.querySelectorAll(".tdt-row-controls")).toHaveLength(1);
+    expect(
+      document.querySelector('.tdt-row-controls[data-tdt-controls-for="rust"]')
+    ).toBeNull();
+    expect(
+      document.querySelector(
+        '.tdt-row-controls[data-tdt-controls-for="valorant"]'
+      )
+    ).not.toBeNull();
   });
 });

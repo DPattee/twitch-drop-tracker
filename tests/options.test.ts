@@ -11,7 +11,7 @@ import {
   getSettings,
   packShards
 } from "../src/shared/storage";
-import type { CampaignCache, GamePreference } from "../src/shared/types";
+import type { CampaignCache, CampaignSnapshot, ExtensionSettings, GamePreference } from "../src/shared/types";
 
 type ChangeListener = (
   changes: Record<string, chrome.storage.StorageChange>,
@@ -595,5 +595,439 @@ describe("options page incognito live cache updates", () => {
       const badge = document.querySelector("#followed-list .badge-active");
       expect(badge?.textContent).toBe("Active drop");
     });
+  });
+});
+
+function loadPolishOptionsBody(): void {
+  const bodyMatch = optionsHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+  const bodyHtml = (bodyMatch ? bodyMatch[1] : optionsHtml).replace(
+    /<script[\s\S]*?<\/script>/gi,
+    ""
+  );
+  document.body.innerHTML = bodyHtml;
+}
+
+function clonePolishValue<T>(value: T): T {
+  return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
+}
+
+function createPolishChromeMock(options?: {
+  settings?: ExtensionSettings;
+  prefs?: GamePreference[];
+  cache?: CampaignCache | null;
+  sendMessageImpl?: (message: unknown) => Promise<unknown>;
+}) {
+  const listeners = new Set<ChangeListener>();
+  const syncStore = new Map<string, unknown>();
+  const localStore = new Map<string, unknown>();
+
+  if (options?.settings) {
+    syncStore.set(SETTINGS_KEY, clonePolishValue(options.settings));
+  }
+  if (options?.prefs && options.prefs.length > 0) {
+    const shards = packShards(options.prefs);
+    syncStore.set(GAMES_META_KEY, {
+      version: 2,
+      shardCount: shards.length,
+      updatedAt: Date.now()
+    });
+    shards.forEach((shard, idx) => {
+      syncStore.set(`${GAMES_SHARD_PREFIX}${idx}`, clonePolishValue(shard));
+    });
+  }
+  if (options?.cache) {
+    localStore.set(CAMPAIGN_CACHE_KEY, clonePolishValue(options.cache));
+  }
+
+  function makeArea(store: Map<string, unknown>, areaName: "sync" | "local") {
+    return {
+      get: vi.fn(
+        async (
+          keys?: string | string[] | Record<string, unknown> | null
+        ): Promise<Record<string, unknown>> => {
+          const result: Record<string, unknown> = {};
+          if (keys === undefined || keys === null) {
+            for (const [k, v] of store.entries()) {
+              result[k] = clonePolishValue(v);
+            }
+            return result;
+          }
+          if (typeof keys === "string") {
+            if (store.has(keys)) {
+              result[keys] = clonePolishValue(store.get(keys));
+            }
+            return result;
+          }
+          if (Array.isArray(keys)) {
+            for (const k of keys) {
+              if (store.has(k)) {
+                result[k] = clonePolishValue(store.get(k));
+              }
+            }
+            return result;
+          }
+          for (const [k, fallback] of Object.entries(keys)) {
+            result[k] = store.has(k) ? clonePolishValue(store.get(k)) : fallback;
+          }
+          return result;
+        }
+      ),
+      set: vi.fn(async (items: Record<string, unknown>): Promise<void> => {
+        const changes: Record<string, chrome.storage.StorageChange> = {};
+        for (const [k, v] of Object.entries(items)) {
+          const oldValue = store.has(k) ? clonePolishValue(store.get(k)) : undefined;
+          store.set(k, clonePolishValue(v));
+          changes[k] = { oldValue, newValue: clonePolishValue(v) };
+        }
+        for (const listener of listeners) {
+          listener(changes, areaName);
+        }
+      }),
+      remove: vi.fn(async (keys: string | string[]): Promise<void> => {
+        const keyList = Array.isArray(keys) ? keys : [keys];
+        const changes: Record<string, chrome.storage.StorageChange> = {};
+        for (const k of keyList) {
+          if (store.has(k)) {
+            const oldValue = clonePolishValue(store.get(k));
+            store.delete(k);
+            changes[k] = { oldValue };
+          }
+        }
+        if (Object.keys(changes).length > 0) {
+          for (const listener of listeners) {
+            listener(changes, areaName);
+          }
+        }
+      })
+    };
+  }
+
+  const sendMessage = vi.fn(
+    options?.sendMessageImpl ?? (async () => ({ ok: true }))
+  );
+
+  const chromeMock = {
+    storage: {
+      sync: makeArea(syncStore, "sync"),
+      local: makeArea(localStore, "local"),
+      onChanged: {
+        addListener: vi.fn((fn: ChangeListener) => {
+          listeners.add(fn);
+        }),
+        removeListener: vi.fn((fn: ChangeListener) => {
+          listeners.delete(fn);
+        })
+      }
+    },
+    runtime: {
+      sendMessage
+    }
+  };
+
+  return { chromeMock, sendMessage, localStore };
+}
+
+function makePolishCampaign(
+  overrides: Partial<CampaignSnapshot> = {}
+): CampaignSnapshot {
+  const now = Date.now();
+  return {
+    id: overrides.id ?? "camp-1",
+    name: overrides.name ?? "Season Drops",
+    status: overrides.status ?? "ACTIVE",
+    gameId: overrides.gameId ?? "g-1",
+    gameKey: overrides.gameKey ?? "valorant",
+    gameName: overrides.gameName ?? "VALORANT",
+    startAt: overrides.startAt ?? new Date(now - 3600_000).toISOString(),
+    endAt: overrides.endAt ?? new Date(now + 24 * 3600_000).toISOString(),
+    watchDrops: overrides.watchDrops ?? [],
+    ignoredSubDropCount: overrides.ignoredSubDropCount ?? 0
+  };
+}
+
+describe("options UI polish", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-25T12:00:00.000Z"));
+    document.body.innerHTML = "";
+    loadPolishOptionsBody();
+  });
+
+  afterEach(() => {
+    window.dispatchEvent(new Event("pagehide"));
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    document.body.innerHTML = "";
+  });
+
+  it("Refresh button sends REFRESH_CAMPAIGNS, updates #cache-status-text, and renders Active drop badges", async () => {
+    const now = Date.now();
+    const refreshedCache: CampaignCache = {
+      fetchedAt: now,
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [
+        makePolishCampaign({
+          id: "camp-val",
+          gameId: "g-1",
+          gameKey: "valorant",
+          gameName: "VALORANT"
+        })
+      ]
+    };
+
+    const { chromeMock, sendMessage } = createPolishChromeMock({
+      prefs: [
+        {
+          key: "valorant",
+          displayName: "VALORANT",
+          status: "followed",
+          twitchGameId: "g-1",
+          updatedAt: now
+        },
+        {
+          key: "rust",
+          displayName: "Rust",
+          status: "followed",
+          twitchGameId: "g-2",
+          updatedAt: now
+        }
+      ],
+      cache: null,
+      sendMessageImpl: async () => ({
+        ok: true,
+        cache: refreshedCache
+      })
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    await import("../src/options/options");
+    await vi.advanceTimersByTimeAsync(0);
+
+    const statusText = document.getElementById("cache-status-text")!;
+    const refreshBtn = document.getElementById(
+      "refresh-campaigns-btn"
+    ) as HTMLButtonElement;
+
+    expect(statusText.textContent).toContain("Not scanned yet");
+    expect(document.querySelectorAll(".badge-active")).toHaveLength(0);
+
+    refreshBtn.click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(sendMessage).toHaveBeenCalledWith({ type: "REFRESH_CAMPAIGNS" });
+    expect(statusText.textContent).toBe("Twitch connected · Last scanned just now");
+    expect(statusText.classList.contains("is-ok")).toBe(true);
+
+    const valorantRow = document.querySelector<HTMLElement>(
+      '.game-row[data-game-key="valorant"]'
+    )!;
+    const rustRow = document.querySelector<HTMLElement>(
+      '.game-row[data-game-key="rust"]'
+    )!;
+
+    expect(valorantRow.querySelector(".badge-active")?.textContent).toBe(
+      "Active drop"
+    );
+    expect(rustRow.querySelector(".badge-active")).toBeNull();
+  });
+
+  it("multi-step undoStack restores sequential removals and Clear All Games", async () => {
+    const now = Date.now();
+    const { chromeMock } = createPolishChromeMock({
+      prefs: [
+        {
+          key: "valorant",
+          displayName: "VALORANT",
+          status: "followed",
+          updatedAt: now
+        },
+        {
+          key: "rust",
+          displayName: "Rust",
+          status: "followed",
+          updatedAt: now
+        },
+        {
+          key: "dota 2",
+          displayName: "Dota 2",
+          status: "ignored",
+          updatedAt: now
+        }
+      ]
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    await import("../src/options/options");
+    await vi.advanceTimersByTimeAsync(0);
+
+    const undoBanner = document.getElementById("undo-banner")!;
+    const undoText = document.getElementById("undo-text")!;
+    const undoBtn = document.getElementById("undo-btn") as HTMLButtonElement;
+    const clearGamesBtn = document.getElementById(
+      "clear-games-btn"
+    ) as HTMLButtonElement;
+    const clearConfirmBtn = document.getElementById(
+      "clear-confirm-btn"
+    ) as HTMLButtonElement;
+
+    expect(undoBanner.hidden).toBe(true);
+    expect(document.getElementById("followed-count")?.textContent).toBe("2");
+    expect(document.getElementById("ignored-count")?.textContent).toBe("1");
+
+    // Step 1: Remove Rust
+    document
+      .querySelector<HTMLButtonElement>(
+        '.game-row[data-game-key="rust"] .btn-primary'
+      )!
+      .click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(undoBanner.hidden).toBe(false);
+    expect(undoText.textContent).toBe("Removed Rust.");
+    expect(document.getElementById("followed-count")?.textContent).toBe("1");
+
+    // Step 2: Remove VALORANT
+    document
+      .querySelector<HTMLButtonElement>(
+        '.game-row[data-game-key="valorant"] .btn-primary'
+      )!
+      .click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(undoText.textContent).toBe("Removed VALORANT.");
+    expect(document.getElementById("followed-count")?.textContent).toBe("0");
+
+    // Undo step 2 -> restores VALORANT, keeps Rust on stack
+    undoBtn.click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(document.getElementById("followed-count")?.textContent).toBe("1");
+    expect(
+      document.querySelector('.game-row[data-game-key="valorant"]')
+    ).not.toBeNull();
+    expect(undoBanner.hidden).toBe(false);
+    expect(undoText.textContent).toBe("Removed Rust.");
+
+    // Undo step 1 -> restores Rust, stack now empty
+    undoBtn.click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(document.getElementById("followed-count")?.textContent).toBe("2");
+    expect(
+      document.querySelector('.game-row[data-game-key="rust"]')
+    ).not.toBeNull();
+    expect(undoBanner.hidden).toBe(true);
+
+    // Clear All Games -> pushes bulk undo step and restores all 3 games
+    clearGamesBtn.click();
+    clearConfirmBtn.click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(document.getElementById("followed-count")?.textContent).toBe("0");
+    expect(document.getElementById("ignored-count")?.textContent).toBe("0");
+    expect(undoBanner.hidden).toBe(false);
+    expect(undoText.textContent).toBe("Cleared 3 games.");
+
+    undoBtn.click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(document.getElementById("followed-count")?.textContent).toBe("2");
+    expect(document.getElementById("ignored-count")?.textContent).toBe("1");
+    expect(undoBanner.hidden).toBe(true);
+  });
+
+  it("does not push an empty undo entry when Clear All Games is confirmed on an already-empty list", async () => {
+    const { chromeMock } = createPolishChromeMock({ prefs: [] });
+    vi.stubGlobal("chrome", chromeMock);
+
+    await import("../src/options/options");
+    await vi.advanceTimersByTimeAsync(0);
+
+    const undoBanner = document.getElementById("undo-banner")!;
+    const clearGamesBtn = document.getElementById(
+      "clear-games-btn"
+    ) as HTMLButtonElement;
+    const clearConfirmBtn = document.getElementById(
+      "clear-confirm-btn"
+    ) as HTMLButtonElement;
+
+    clearGamesBtn.click();
+    clearConfirmBtn.click();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(undoBanner.hidden).toBe(true);
+    expect(document.getElementById("followed-count")?.textContent).toBe("0");
+    expect(document.getElementById("ignored-count")?.textContent).toBe("0");
+  });
+
+  it("does not drop a stacked undo entry when Undo is double-clicked while async storage writes are in flight", async () => {
+    const now = Date.now();
+    const { chromeMock } = createPolishChromeMock({
+      prefs: [
+        {
+          key: "valorant",
+          displayName: "VALORANT",
+          status: "followed",
+          updatedAt: now
+        },
+        {
+          key: "rust",
+          displayName: "Rust",
+          status: "followed",
+          updatedAt: now
+        }
+      ]
+    });
+
+    // Simulate realistic async Chrome storage IPC delay on sync.set.
+    const originalSet = chromeMock.storage.sync.set;
+    chromeMock.storage.sync.set = vi.fn(
+      async (items: Record<string, unknown>) => {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return originalSet(items);
+      }
+    );
+    vi.stubGlobal("chrome", chromeMock);
+
+    await import("../src/options/options");
+    await vi.advanceTimersByTimeAsync(50);
+
+    // Step 1: Individual removal of Rust
+    document
+      .querySelector<HTMLButtonElement>(
+        '.game-row[data-game-key="rust"] .btn-primary'
+      )!
+      .click();
+    await vi.advanceTimersByTimeAsync(50);
+
+    // Step 2: Clear All Games (remaining VALORANT)
+    (document.getElementById("clear-games-btn") as HTMLButtonElement).click();
+    (document.getElementById("clear-confirm-btn") as HTMLButtonElement).click();
+    await vi.advanceTimersByTimeAsync(50);
+
+    const undoBanner = document.getElementById("undo-banner")!;
+    const undoBtn = document.getElementById("undo-btn") as HTMLButtonElement;
+
+    // Rapid double-click on Undo before the first mergeGamePreferences resolves.
+    undoBtn.click();
+    undoBtn.click();
+    await vi.advanceTimersByTimeAsync(100);
+
+    // If only one undo executed, clicking Undo once more (while banner is still visible) must restore Rust.
+    if (!undoBanner.hidden) {
+      undoBtn.click();
+      await vi.advanceTimersByTimeAsync(50);
+    }
+
+    expect(document.getElementById("followed-count")?.textContent).toBe("2");
+    expect(
+      document.querySelector('.game-row[data-game-key="valorant"]')
+    ).not.toBeNull();
+    expect(
+      document.querySelector('.game-row[data-game-key="rust"]')
+    ).not.toBeNull();
+    expect(undoBanner.hidden).toBe(true);
   });
 });

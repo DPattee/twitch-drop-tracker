@@ -56,6 +56,8 @@ export interface EvaluatedCampaign {
   isActive: boolean;
   totalWatchDrops: number;
   collectedWatchDrops: number;
+  claimedWatchDrops: number;
+  unclaimedEarnedWatchDrops: number;
   hasUncollected: boolean;
   allCollected: boolean;
   msRemaining: number;

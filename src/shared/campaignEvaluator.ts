@@ -31,10 +31,21 @@ export function evaluateCampaign(
   const preference = matched?.status ?? "neutral";
 
   const totalWatchDrops = campaign.watchDrops.length;
-  const collectedWatchDrops = campaign.watchDrops.reduce(
-    (count, drop) => count + (isWatchDropCollected(drop) ? 1 : 0),
-    0
-  );
+  let collectedWatchDrops = 0;
+  let claimedWatchDrops = 0;
+  let unclaimedEarnedWatchDrops = 0;
+
+  for (const drop of campaign.watchDrops) {
+    const collected = isWatchDropCollected(drop);
+    if (collected) {
+      collectedWatchDrops += 1;
+      if (drop.isClaimed) {
+        claimedWatchDrops += 1;
+      } else {
+        unclaimedEarnedWatchDrops += 1;
+      }
+    }
+  }
 
   // Zero watch-time drops (e.g. sub-only campaign) stays strictly neutral.
   const hasUncollected =
@@ -61,6 +72,8 @@ export function evaluateCampaign(
     isActive,
     totalWatchDrops,
     collectedWatchDrops,
+    claimedWatchDrops,
+    unclaimedEarnedWatchDrops,
     hasUncollected,
     allCollected,
     msRemaining,

@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   findCampaignRowElements,
   mountRowControls,
-  parseFallbackEndDate
+  parseFallbackEndDate,
+  pruneOrphanedControls
 } from "../src/content/domParser";
 
 describe("parseFallbackEndDate", () => {
@@ -462,5 +463,72 @@ describe("mountRowControls", () => {
       )
     ).toEqual(["Drop status unknown"]);
     expect(controlsEl.querySelector(".tdt-pill-urgent")).toBeNull();
+  });
+
+  it("stops pointerdown and pointerup propagation on controlsEl and buttons", () => {
+    document.body.innerHTML = `
+      <main>
+        <div class="row-wrapper">
+          <button aria-expanded="false">
+            <img src="box.jpg" alt="Rust" />
+            <h3>Rust</h3>
+            <span>Dec 21 - Dec 28, 2026</span>
+          </button>
+        </div>
+      </main>
+    `;
+
+    const [row] = findCampaignRowElements(document);
+    const parentPointerDown = vi.fn();
+    const parentPointerUp = vi.fn();
+    row.mountEl.addEventListener("pointerdown", parentPointerDown);
+    row.mountEl.addEventListener("pointerup", parentPointerUp);
+
+    const controlsEl = mountRowControls(
+      row,
+      {
+        preference: "neutral",
+        isTempRevealed: false,
+        shouldDim: false,
+        isEndingSoon: false,
+        msRemaining: 0,
+        totalWatchDrops: 1,
+        collectedWatchDrops: 0,
+        gameName: "Rust"
+      },
+      { onToggleFollow: vi.fn(), onToggleIgnore: vi.fn() }
+    );
+
+    const followBtn = controlsEl.querySelector<HTMLButtonElement>(".tdt-btn-follow")!;
+    const ignoreBtn = controlsEl.querySelector<HTMLButtonElement>(".tdt-btn-ignore")!;
+
+    for (const target of [controlsEl, followBtn, ignoreBtn]) {
+      target.dispatchEvent(new Event("pointerdown", { bubbles: true, cancelable: true }));
+      target.dispatchEvent(new Event("pointerup", { bubbles: true, cancelable: true }));
+    }
+
+    expect(parentPointerDown).not.toHaveBeenCalled();
+    expect(parentPointerUp).not.toHaveBeenCalled();
+  });
+
+  it("pruneOrphanedControls removes unreferenced .tdt-row-controls while keeping active ones", () => {
+    document.body.innerHTML = `
+      <main>
+        <div id="c1" class="tdt-root tdt-row-controls"></div>
+        <div id="c2" class="tdt-root tdt-row-controls"></div>
+        <div id="c3" class="tdt-root tdt-row-controls"></div>
+      </main>
+    `;
+
+    const c1 = document.getElementById("c1")!;
+    const c2 = document.getElementById("c2")!;
+    const c3 = document.getElementById("c3")!;
+
+    pruneOrphanedControls(new Set([c2]), document);
+
+    expect(c1.isConnected).toBe(false);
+    expect(c2.isConnected).toBe(true);
+    expect(c3.isConnected).toBe(false);
+    expect(document.querySelectorAll(".tdt-row-controls")).toHaveLength(1);
   });
 });

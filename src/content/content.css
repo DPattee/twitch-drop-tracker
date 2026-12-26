@@ -242,3 +242,15 @@
   outline: 2px solid #a970ff;
   outline-offset: 2px;
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .tdt-focus-pulse {
+    animation: none;
+    box-shadow: 0 0 0 3px rgba(145, 71, 255, 0.75);
+  }
+
+  .tdt-dimmed,
+  .tdt-btn {
+    transition: none;
+  }
+}
