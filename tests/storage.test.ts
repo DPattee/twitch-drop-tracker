@@ -4,10 +4,16 @@ import {
   DEFAULT_SETTINGS,
   GAMES_META_KEY,
   GAMES_SHARD_PREFIX,
+  MAX_DISPLAY_NAME_LENGTH,
+  MAX_KEY_LENGTH,
+  MAX_METADATA_FIELD_LENGTH,
   MAX_SHARD_BYTES,
+  MAX_SYNC_TOTAL_BYTES,
   NOTIFIED_CAMPAIGNS_KEY,
   NOTIFIED_TTL_MS,
   SETTINGS_KEY,
+  SyncQuotaError,
+  formatStorageErrorMessage,
   getCampaignCache,
   getGamePreferences,
   getNotifiedCampaignIds,
@@ -15,13 +21,16 @@ import {
   markCampaignsNotified,
   mergeGamePreferences,
   migrateLegacySettings,
+  normalizeScanInterval,
   onStorageChanged,
   packShards,
+  patchExistingGamePreferences,
   removeGamePreference,
   replaceAllGamePreferences,
   resetSettings,
   saveCampaignCache,
   saveSettings,
+  sanitizeGamePreference,
   setGamePreference,
   unpackShards
 } from "../src/shared/storage";
@@ -169,6 +178,40 @@ describe("packShards / unpackShards", () => {
     expect(shards[0]).toHaveLength(1);
     expect(shards[0][0].status).toBe("followed");
   });
+
+  it("caps oversized key, displayName, slug, and twitchGameId in sanitizeGamePreference and packShards", () => {
+    const oversized: GamePreference = {
+      key: "k".repeat(500),
+      displayName: "D".repeat(500),
+      status: "followed",
+      twitchGameId: "9".repeat(120),
+      slug: "s".repeat(500),
+      updatedAt: 1234
+    };
+
+    const sanitized = sanitizeGamePreference(oversized);
+    expect(sanitized.key).toHaveLength(MAX_KEY_LENGTH);
+    expect(sanitized.displayName).toHaveLength(MAX_DISPLAY_NAME_LENGTH);
+    expect(sanitized.slug).toHaveLength(MAX_METADATA_FIELD_LENGTH);
+    expect(sanitized.twitchGameId).toHaveLength(64);
+
+    const shards = packShards([oversized]);
+    expect(shards).toHaveLength(1);
+    expect(shards[0][0].key).toHaveLength(MAX_KEY_LENGTH);
+    expect(shards[0][0].displayName).toHaveLength(MAX_DISPLAY_NAME_LENGTH);
+    expect(shards[0][0].slug).toHaveLength(MAX_METADATA_FIELD_LENGTH);
+  });
+
+  it("throws SyncQuotaError when a single sanitized entry exceeds maxBytes", () => {
+    const entry: GamePreference = {
+      key: "x".repeat(150),
+      displayName: "X".repeat(150),
+      status: "followed",
+      updatedAt: 100
+    };
+
+    expect(() => packShards([entry], 120)).toThrow(SyncQuotaError);
+  });
 });
 
 describe("chrome.storage wrapper", () => {
@@ -233,8 +276,8 @@ describe("chrome.storage wrapper", () => {
     expect(reset).toEqual(DEFAULT_SETTINGS);
   });
 
-  it("writes 550+ games across sync shards, cleans up stale tail shards on shrink, and handles set/merge/remove", async () => {
-    const games = makeSyntheticGames(550);
+  it("writes 450 games across sync shards, cleans up stale tail shards on shrink, and handles set/merge/remove", async () => {
+    const games = makeSyntheticGames(450);
     await replaceAllGamePreferences(games);
 
     const meta = syncArea._raw.get(GAMES_META_KEY) as {
@@ -242,10 +285,10 @@ describe("chrome.storage wrapper", () => {
       shardCount: number;
     };
     expect(meta.version).toBe(2);
-    expect(meta.shardCount).toBeGreaterThan(10);
+    expect(meta.shardCount).toBeGreaterThan(8);
 
     const loaded = await getGamePreferences();
-    expect(Object.keys(loaded)).toHaveLength(550);
+    expect(Object.keys(loaded)).toHaveLength(450);
 
     // Shrink down to 2 games and verify tail shards are removed
     await replaceAllGamePreferences([games[0], games[1]]);
@@ -291,6 +334,299 @@ describe("chrome.storage wrapper", () => {
 
     expect(await getGamePreferences()).toEqual({});
     expect(syncArea._raw.has(`${GAMES_SHARD_PREFIX}0`)).toBe(false);
+  });
+
+  it("throws SyncQuotaError before calling chrome.storage.sync.set when total bytes exceed MAX_SYNC_TOTAL_BYTES", async () => {
+    const oversizedGames = makeSyntheticGames(550);
+    await expect(
+      replaceAllGamePreferences(oversizedGames)
+    ).rejects.toThrow(SyncQuotaError);
+
+    expect(syncArea.set).not.toHaveBeenCalled();
+    expect(syncArea._raw.has(GAMES_META_KEY)).toBe(false);
+  });
+
+  it("serializes concurrent setGamePreference, removeGamePreference, and saveSettings without lost updates or deadlock", async () => {
+    // Seed legacy v0.1.0 keys to verify writeGamePreferencesUnlocked -> readSettingsUnlocked migrates without deadlocking
+    syncArea._raw.set("enableFiltering", false);
+    syncArea._raw.set("enableNotifications", true);
+
+    const originalGet = syncArea.get;
+    const originalSet = syncArea.set;
+    syncArea.get = vi.fn(async (keys) => {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      return originalGet(keys);
+    });
+    syncArea.set = vi.fn(async (items) => {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      return originalSet(items);
+    });
+
+    await replaceAllGamePreferences([
+      {
+        key: "to remove",
+        displayName: "To Remove",
+        status: "ignored",
+        updatedAt: 10
+      }
+    ]);
+
+    await Promise.all([
+      setGamePreference({
+        key: "valorant",
+        displayName: "VALORANT",
+        status: "followed",
+        updatedAt: 100
+      }),
+      setGamePreference({
+        key: "warframe",
+        displayName: "Warframe",
+        status: "followed",
+        updatedAt: 101
+      }),
+      removeGamePreference("to remove"),
+      saveSettings({ scanIntervalMinutes: 15 }),
+      saveSettings({ enableNotifications: false })
+    ]);
+
+    const prefs = await getGamePreferences();
+    expect(Object.keys(prefs).sort()).toEqual(["valorant", "warframe"]);
+    expect(prefs["to remove"]).toBeUndefined();
+
+    const settings = await getSettings();
+    expect(settings).toEqual({
+      enableFiltering: false,
+      enableNotifications: false,
+      scanIntervalMinutes: 15
+    });
+    expect(syncArea._raw.has("enableFiltering")).toBe(false);
+    expect(syncArea._raw.has("enableNotifications")).toBe(false);
+  });
+
+  it("patchExistingGamePreferences updates existing entries and never resurrects games deleted while in flight", async () => {
+    await replaceAllGamePreferences([
+      {
+        key: "valorant",
+        displayName: "VALORANT",
+        status: "followed",
+        updatedAt: 100
+      },
+      {
+        key: "deleted game",
+        displayName: "Deleted Game",
+        status: "ignored",
+        updatedAt: 100
+      }
+    ]);
+
+    // Simulate user deleting "deleted game" while an async GQL scan was in flight
+    await removeGamePreference("deleted game");
+
+    const updated = await patchExistingGamePreferences([
+      {
+        key: "valorant",
+        twitchGameId: "516575",
+        slug: "valorant",
+        updatedAt: 200
+      },
+      {
+        key: "deleted game",
+        twitchGameId: "999999",
+        slug: "deleted-game",
+        updatedAt: 200
+      }
+    ]);
+
+    expect(updated["deleted game"]).toBeUndefined();
+    expect(updated.valorant.twitchGameId).toBe("516575");
+    expect(updated.valorant.slug).toBe("valorant");
+
+    const persisted = await getGamePreferences();
+    expect(persisted["deleted game"]).toBeUndefined();
+    expect(persisted.valorant.twitchGameId).toBe("516575");
+  });
+
+  it("formats quota and rate-limit storage errors cleanly for UI display", () => {
+    expect(formatStorageErrorMessage(new SyncQuotaError("Custom quota"))).toBe(
+      "Custom quota"
+    );
+    expect(
+      formatStorageErrorMessage(
+        new Error("MAX_WRITE_OPERATIONS_PER_MINUTE quota exceeded")
+      )
+    ).toContain("rate limit");
+    expect(
+      formatStorageErrorMessage(new Error("QUOTA_BYTES_PER_ITEM quota exceeded"))
+    ).toContain("8,192");
+    expect(
+      formatStorageErrorMessage(
+        new Error(`QUOTA_BYTES (${MAX_SYNC_TOTAL_BYTES}) exceeded`)
+      )
+    ).toContain("102,400");
+  });
+
+  it("replaces old key via setGamePreference when same twitchGameId is saved under a renamed key", async () => {
+    await setGamePreference({
+      key: "old game name",
+      displayName: "Old Game Name",
+      status: "ignored",
+      twitchGameId: "424242",
+      slug: "old-game-slug",
+      updatedAt: 100
+    });
+
+    const afterRename = await setGamePreference({
+      key: "new game name",
+      displayName: "New Game Name",
+      status: "followed",
+      twitchGameId: "424242",
+      updatedAt: 200
+    });
+
+    expect(afterRename["old game name"]).toBeUndefined();
+    expect(afterRename["new game name"]).toEqual({
+      key: "new game name",
+      displayName: "New Game Name",
+      status: "followed",
+      twitchGameId: "424242",
+      slug: "old-game-slug",
+      updatedAt: 200
+    });
+    expect(Object.keys(await getGamePreferences())).toEqual(["new game name"]);
+  });
+
+  it("resolves mergeGamePreferences conflicts deterministically by newest updatedAt across key renames", async () => {
+    await replaceAllGamePreferences([
+      {
+        key: "game alpha",
+        displayName: "Game Alpha",
+        status: "followed",
+        twitchGameId: "111",
+        slug: "game-alpha",
+        updatedAt: 500
+      },
+      {
+        key: "old beta",
+        displayName: "Old Beta",
+        status: "ignored",
+        twitchGameId: "222",
+        slug: "beta-slug",
+        updatedAt: 500
+      }
+    ]);
+
+    await mergeGamePreferences([
+      // Older incoming (same key) must NOT overwrite newer local
+      {
+        key: "game alpha",
+        displayName: "Game Alpha Stale",
+        status: "ignored",
+        updatedAt: 100
+      },
+      // Older incoming (different key, same twitchGameId) must NOT replace newer local
+      {
+        key: "stale beta rename",
+        displayName: "Stale Beta Rename",
+        status: "followed",
+        twitchGameId: "222",
+        updatedAt: 400
+      }
+    ]);
+
+    const afterOlderMerge = await getGamePreferences();
+    expect(afterOlderMerge["game alpha"].status).toBe("followed");
+    expect(afterOlderMerge["old beta"].status).toBe("ignored");
+    expect(afterOlderMerge["stale beta rename"]).toBeUndefined();
+
+    // Newer incoming across key rename replaces old key and inherits missing slug
+    await mergeGamePreferences([
+      {
+        key: "new beta",
+        displayName: "New Beta",
+        status: "followed",
+        twitchGameId: "222",
+        updatedAt: 800
+      },
+      // Duplicate within incoming batch: newest wins
+      {
+        key: "gamma v1",
+        displayName: "Gamma V1",
+        status: "ignored",
+        twitchGameId: "333",
+        updatedAt: 300
+      },
+      {
+        key: "gamma v2",
+        displayName: "Gamma V2",
+        status: "followed",
+        twitchGameId: "333",
+        updatedAt: 900
+      }
+    ]);
+
+    const afterNewerMerge = await getGamePreferences();
+    expect(afterNewerMerge["old beta"]).toBeUndefined();
+    expect(afterNewerMerge["new beta"]).toEqual({
+      key: "new beta",
+      displayName: "New Beta",
+      status: "followed",
+      twitchGameId: "222",
+      slug: "beta-slug",
+      updatedAt: 800
+    });
+    expect(afterNewerMerge["gamma v1"]).toBeUndefined();
+    expect(afterNewerMerge["gamma v2"].status).toBe("followed");
+  });
+
+  it("patchExistingGamePreferences renames key and displayName in place and prunes duplicate stale keys for same twitchGameId", async () => {
+    await replaceAllGamePreferences([
+      {
+        key: "legacy name",
+        displayName: "Legacy Name",
+        status: "followed",
+        twitchGameId: "777",
+        slug: "legacy-slug",
+        updatedAt: 100
+      },
+      {
+        key: "duplicate stale",
+        displayName: "Duplicate Stale",
+        status: "ignored",
+        twitchGameId: "777",
+        updatedAt: 50
+      }
+    ]);
+
+    const patched = await patchExistingGamePreferences([
+      {
+        key: "renamed game",
+        displayName: "Renamed Game",
+        twitchGameId: "777",
+        slug: "renamed-slug",
+        updatedAt: 300
+      }
+    ]);
+
+    expect(Object.keys(patched)).toEqual(["renamed game"]);
+    expect(patched["renamed game"]).toEqual({
+      key: "renamed game",
+      displayName: "Renamed Game",
+      status: "followed",
+      twitchGameId: "777",
+      slug: "renamed-slug",
+      updatedAt: 300
+    });
+  });
+
+  it("normalizes scanIntervalMinutes onto allowed selector values", () => {
+    expect(normalizeScanInterval(0)).toBe(0);
+    expect(normalizeScanInterval(0.001)).toBe(15);
+    expect(normalizeScanInterval(20)).toBe(15);
+    expect(normalizeScanInterval(25)).toBe(30);
+    expect(normalizeScanInterval(120)).toBe(60);
+    expect(normalizeScanInterval(-1)).toBe(30);
+    expect(normalizeScanInterval(Number.NaN)).toBe(30);
+    expect(normalizeScanInterval(undefined)).toBe(30);
   });
 
   it("stores campaign cache and notified IDs strictly in local storage and prunes notified IDs after 30 days", async () => {

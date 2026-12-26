@@ -2,6 +2,7 @@ import { ENDING_SOON_MS, evaluateCampaign } from "../shared/campaignEvaluator";
 import type { PageStatusResponse, RuntimeRequest } from "../shared/messages";
 import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
 import {
+  formatStorageErrorMessage,
   getCampaignCache,
   getGamePreferences,
   getSettings,
@@ -28,6 +29,7 @@ import {
 const RECONCILE_DEBOUNCE_MS = 100;
 const INITIAL_REFRESH_STALE_MS = 5 * 60 * 1000;
 const FOCUS_PULSE_MS = 1800;
+const TOAST_AUTO_HIDE_MS = 6000;
 
 let tempShowHidden = false;
 let tempOnlyFollowed = false;
@@ -44,6 +46,7 @@ let isReconciling = false;
 let rerunRequested = false;
 let activePulseTimer: number | null = null;
 let activePulseEl: HTMLElement | null = null;
+let toastTimer: number | null = null;
 
 function isDropsCampaignsPage(): boolean {
   return window.location.pathname.startsWith("/drops/campaigns");
@@ -81,6 +84,49 @@ function extractDeepLinkGameKey(hash: string): string | null {
   }
 }
 
+function dismissErrorToast(): void {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  document.querySelector(".tdt-toast")?.remove();
+}
+
+function showStorageErrorToast(message: string): void {
+  dismissErrorToast();
+
+  const container = document.body ?? document.documentElement;
+  if (!container) {
+    return;
+  }
+
+  const toast = document.createElement("div");
+  toast.className = "tdt-root tdt-toast";
+  toast.setAttribute("role", "alert");
+  toast.setAttribute("aria-live", "assertive");
+
+  const textEl = document.createElement("span");
+  textEl.className = "tdt-toast-message";
+  textEl.textContent = message;
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "tdt-toast-dismiss";
+  closeBtn.setAttribute("aria-label", "Dismiss error");
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", () => {
+    dismissErrorToast();
+  });
+
+  toast.appendChild(textEl);
+  toast.appendChild(closeBtn);
+  container.appendChild(toast);
+
+  toastTimer = window.setTimeout(() => {
+    dismissErrorToast();
+  }, TOAST_AUTO_HIDE_MS);
+}
+
 function resetPageState(): void {
   tempShowHidden = false;
   tempOnlyFollowed = false;
@@ -90,6 +136,7 @@ function resetPageState(): void {
   nonFollowedCount = 0;
   hasTriggeredInitialRefresh = false;
   pendingDeepLinkKey = null;
+  dismissErrorToast();
 }
 
 function matchSnapshotForRow(
@@ -145,28 +192,32 @@ async function togglePreference(
   targetStatus: GamePreferenceStatus,
   matched?: CampaignSnapshot
 ): Promise<void> {
-  const prefs = await getGamePreferences();
-  const existing = matchGamePreference(
-    { id: matched?.gameId, name: row.gameName },
-    prefs
-  );
+  try {
+    const prefs = await getGamePreferences();
+    const existing = matchGamePreference(
+      { id: matched?.gameId, name: row.gameName },
+      prefs
+    );
 
-  if (existing?.status === targetStatus) {
-    await removeGamePreference(existing.key);
-  } else {
-    const key = existing?.key ?? row.gameKey;
-    const entry: GamePreference = {
-      key,
-      displayName: row.gameName,
-      status: targetStatus,
-      twitchGameId: matched?.gameId ?? existing?.twitchGameId,
-      slug: matched?.gameSlug ?? existing?.slug,
-      updatedAt: Date.now()
-    };
-    await setGamePreference(entry);
+    if (existing?.status === targetStatus) {
+      await removeGamePreference(existing.key);
+    } else {
+      const key = existing?.key ?? row.gameKey;
+      const entry: GamePreference = {
+        key,
+        displayName: row.gameName,
+        status: targetStatus,
+        twitchGameId: matched?.gameId ?? existing?.twitchGameId,
+        slug: matched?.gameSlug ?? existing?.slug,
+        updatedAt: Date.now()
+      };
+      await setGamePreference(entry);
+    }
+  } catch (err) {
+    showStorageErrorToast(formatStorageErrorMessage(err));
+  } finally {
+    await reconcilePage();
   }
-
-  await reconcilePage();
 }
 
 function triggerPulse(rowEl: HTMLElement): void {

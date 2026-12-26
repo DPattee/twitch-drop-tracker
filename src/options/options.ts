@@ -4,10 +4,13 @@ import {
   GAMES_META_KEY,
   GAMES_SHARD_PREFIX,
   SETTINGS_KEY,
+  dedupePreferencesByTwitchGameId,
+  formatStorageErrorMessage,
   getCampaignCache,
   getGamePreferences,
   getSettings,
   mergeGamePreferences,
+  normalizeScanInterval,
   onStorageChanged,
   removeGamePreference,
   replaceAllGamePreferences,
@@ -155,28 +158,19 @@ function setFeedback(
 }
 
 function applySettingsToForm(settings: ExtensionSettings): void {
-  currentSettings = settings;
+  const normalizedInterval = normalizeScanInterval(settings.scanIntervalMinutes);
+  currentSettings = {
+    ...settings,
+    scanIntervalMinutes: normalizedInterval
+  };
   if (enableFilteringInput) {
-    enableFilteringInput.checked = settings.enableFiltering;
+    enableFilteringInput.checked = currentSettings.enableFiltering;
   }
   if (enableNotificationsInput) {
-    enableNotificationsInput.checked = settings.enableNotifications;
+    enableNotificationsInput.checked = currentSettings.enableNotifications;
   }
   if (scanIntervalSelect) {
-    const valueStr = String(settings.scanIntervalMinutes);
-    const hasOption = Array.from(scanIntervalSelect.options).some(
-      (opt) => opt.value === valueStr
-    );
-    if (!hasOption) {
-      const customOption = document.createElement("option");
-      customOption.value = valueStr;
-      customOption.textContent =
-        settings.scanIntervalMinutes === 0
-          ? "Manual only"
-          : `Every ${settings.scanIntervalMinutes} minutes`;
-      scanIntervalSelect.appendChild(customOption);
-    }
-    scanIntervalSelect.value = valueStr;
+    scanIntervalSelect.value = String(normalizedInterval);
   }
 }
 
@@ -275,9 +269,18 @@ function hideUndoBanner(): void {
 
 async function handleRemoveGame(entry: GamePreference): Promise<void> {
   const snapshot: GamePreference = { ...entry };
-  gamePrefs = await removeGamePreference(entry.key);
-  showUndoBanner(snapshot);
-  renderGameLists();
+  try {
+    gamePrefs = await removeGamePreference(entry.key);
+    showUndoBanner(snapshot);
+    renderGameLists();
+  } catch (err) {
+    setFeedback(
+      addGameFeedback,
+      formatStorageErrorMessage(err),
+      "error",
+      "add"
+    );
+  }
 }
 
 async function handleMoveGame(
@@ -289,11 +292,20 @@ async function handleMoveGame(
     status: targetStatus,
     updatedAt: Date.now()
   };
-  gamePrefs = await setGamePreference(updated);
-  if (lastRemoved && lastRemoved.key === entry.key) {
-    hideUndoBanner();
+  try {
+    gamePrefs = await setGamePreference(updated);
+    if (lastRemoved && lastRemoved.key === entry.key) {
+      hideUndoBanner();
+    }
+    renderGameLists();
+  } catch (err) {
+    setFeedback(
+      addGameFeedback,
+      formatStorageErrorMessage(err),
+      "error",
+      "add"
+    );
   }
-  renderGameLists();
 }
 
 function createEmptyState(text: string): HTMLDivElement {
@@ -453,9 +465,10 @@ async function handleAutoSaveSetting(
     currentSettings = await saveSettings(partial);
     flashSaveIndicator();
   } catch (err) {
+    applySettingsToForm(currentSettings);
     setFeedback(
       backupFeedback,
-      `Failed to save settings: ${err instanceof Error ? err.message : String(err)}`,
+      `Failed to save settings: ${formatStorageErrorMessage(err)}`,
       "error",
       "backup"
     );
@@ -477,7 +490,13 @@ async function handleAddGame(status: GamePreferenceStatus): Promise<void> {
     return;
   }
 
-  const existing = gamePrefs[key];
+  const cacheMatch = campaignCache?.campaigns.find(
+    (c) => (c.gameKey || normalizeGameKey(c.gameName)) === key
+  );
+  const existing = matchGamePreference(
+    { id: cacheMatch?.gameId || undefined, name: displayName },
+    gamePrefs
+  );
   const entry: GamePreference = {
     key,
     displayName,
@@ -485,16 +504,33 @@ async function handleAddGame(status: GamePreferenceStatus): Promise<void> {
     updatedAt: Date.now()
   };
 
-  if (existing?.twitchGameId) {
-    entry.twitchGameId = existing.twitchGameId;
+  const resolvedGameId = cacheMatch?.gameId || existing?.twitchGameId;
+  const resolvedSlug = cacheMatch?.gameSlug || existing?.slug;
+  if (resolvedGameId) {
+    entry.twitchGameId = resolvedGameId;
   }
-  if (existing?.slug) {
-    entry.slug = existing.slug;
+  if (resolvedSlug) {
+    entry.slug = resolvedSlug;
   }
 
-  gamePrefs = await setGamePreference(entry);
+  try {
+    gamePrefs = await setGamePreference(entry);
+  } catch (err) {
+    setFeedback(
+      addGameFeedback,
+      formatStorageErrorMessage(err),
+      "error",
+      "add"
+    );
+    return;
+  }
 
-  if (lastRemoved && lastRemoved.key === key) {
+  if (
+    lastRemoved &&
+    (lastRemoved.key === key ||
+      (existing && lastRemoved.key === existing.key) ||
+      (resolvedGameId && lastRemoved.twitchGameId === resolvedGameId))
+  ) {
     hideUndoBanner();
   }
   if (addGameInput) {
@@ -547,7 +583,7 @@ interface ParsedBackup {
   settings: Partial<ExtensionSettings>;
 }
 
-function parseAndValidateBackup(rawText: string): ParsedBackup {
+export function parseAndValidateBackup(rawText: string): ParsedBackup {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
@@ -567,7 +603,6 @@ function parseAndValidateBackup(rawText: string): ParsedBackup {
     throw new Error("Backup is missing a valid games array.");
   }
 
-  const now = Date.now();
   const validGames: GamePreference[] = [];
 
   for (let i = 0; i < parsed.games.length; i += 1) {
@@ -608,7 +643,7 @@ function parseAndValidateBackup(rawText: string): ParsedBackup {
         Number.isFinite(rawEntry.updatedAt) &&
         rawEntry.updatedAt > 0
           ? rawEntry.updatedAt
-          : now
+          : 0
     };
 
     if (typeof rawEntry.twitchGameId === "string" && rawEntry.twitchGameId.trim()) {
@@ -637,11 +672,16 @@ function parseAndValidateBackup(rawText: string): ParsedBackup {
       Number.isFinite(parsed.settings.scanIntervalMinutes) &&
       parsed.settings.scanIntervalMinutes >= 0
     ) {
-      validSettings.scanIntervalMinutes = parsed.settings.scanIntervalMinutes;
+      validSettings.scanIntervalMinutes = normalizeScanInterval(
+        parsed.settings.scanIntervalMinutes
+      );
     }
   }
 
-  return { games: validGames, settings: validSettings };
+  return {
+    games: dedupePreferencesByTwitchGameId(validGames),
+    settings: validSettings
+  };
 }
 
 async function handleImportFile(file: File): Promise<void> {
@@ -667,7 +707,7 @@ async function handleImportFile(file: File): Promise<void> {
   } catch (err) {
     setFeedback(
       backupFeedback,
-      `Import failed: ${err instanceof Error ? err.message : String(err)}`,
+      `Import failed: ${formatStorageErrorMessage(err)}`,
       "error",
       "backup"
     );
@@ -708,7 +748,9 @@ function wireEvents(): void {
     if (!Number.isFinite(parsed) || parsed < 0) {
       return;
     }
-    void handleAutoSaveSetting({ scanIntervalMinutes: parsed });
+    void handleAutoSaveSetting({
+      scanIntervalMinutes: normalizeScanInterval(parsed)
+    });
   });
 
   gameSearchInput?.addEventListener("input", () => {
@@ -729,11 +771,20 @@ function wireEvents(): void {
       hideUndoBanner();
       return;
     }
-    const entryToRestore = lastRemoved;
-    hideUndoBanner();
+    const entryToRestore = { ...lastRemoved };
     void (async () => {
-      gamePrefs = await setGamePreference(entryToRestore);
-      renderGameLists();
+      try {
+        gamePrefs = await setGamePreference(entryToRestore);
+        hideUndoBanner();
+        renderGameLists();
+      } catch (err) {
+        setFeedback(
+          addGameFeedback,
+          formatStorageErrorMessage(err),
+          "error",
+          "add"
+        );
+      }
     })();
   });
 
@@ -759,9 +810,18 @@ function wireEvents(): void {
 
   resetSettingsBtn?.addEventListener("click", () => {
     void (async () => {
-      const defaults = await resetSettings();
-      applySettingsToForm(defaults);
-      setFeedback(backupFeedback, "Defaults restored.", "success", "backup");
+      try {
+        const defaults = await resetSettings();
+        applySettingsToForm(defaults);
+        setFeedback(backupFeedback, "Defaults restored.", "success", "backup");
+      } catch (err) {
+        setFeedback(
+          backupFeedback,
+          `Failed to restore defaults: ${formatStorageErrorMessage(err)}`,
+          "error",
+          "backup"
+        );
+      }
     })();
   });
 
@@ -780,13 +840,22 @@ function wireEvents(): void {
 
   clearConfirmBtn?.addEventListener("click", () => {
     void (async () => {
-      gamePrefs = await replaceAllGamePreferences([]);
-      hideUndoBanner();
-      if (clearConfirmBox) {
-        clearConfirmBox.hidden = true;
+      try {
+        gamePrefs = await replaceAllGamePreferences([]);
+        hideUndoBanner();
+        if (clearConfirmBox) {
+          clearConfirmBox.hidden = true;
+        }
+        renderGameLists();
+        setFeedback(backupFeedback, "All games cleared.", "success", "backup");
+      } catch (err) {
+        setFeedback(
+          backupFeedback,
+          `Failed to clear games: ${formatStorageErrorMessage(err)}`,
+          "error",
+          "backup"
+        );
       }
-      renderGameLists();
-      setFeedback(backupFeedback, "All games cleared.", "success", "backup");
     })();
   });
 

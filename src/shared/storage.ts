@@ -16,14 +16,90 @@ export const LEGACY_SETTINGS_KEYS = [
   "enableNotifications"
 ] as const;
 
+export const ALLOWED_SCAN_INTERVALS = [0, 15, 30, 60] as const;
+
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   enableFiltering: true,
   enableNotifications: false,
   scanIntervalMinutes: 30
 };
 
+/**
+ * Clamps/maps arbitrary scan intervals onto the allowed selector values
+ * (`0` manual only, or nearest of `15 | 30 | 60` for positive numbers).
+ */
+export function normalizeScanInterval(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return DEFAULT_SETTINGS.scanIntervalMinutes;
+  }
+  if (value === 0) {
+    return 0;
+  }
+  if (value < 22.5) {
+    return 15;
+  }
+  if (value < 45) {
+    return 30;
+  }
+  return 60;
+}
+
 export const MAX_SHARD_BYTES = 6500;
+export const MAX_SYNC_ITEM_BYTES = 8192;
+export const MAX_SYNC_TOTAL_BYTES = 102400;
+export const MAX_DISPLAY_NAME_LENGTH = 200;
+export const MAX_KEY_LENGTH = 200;
+export const MAX_METADATA_FIELD_LENGTH = 200;
+const MAX_TWITCH_GAME_ID_LENGTH = 64;
 export const NOTIFIED_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+export class SyncQuotaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SyncQuotaError";
+  }
+}
+
+export function formatStorageErrorMessage(err: unknown): string {
+  if (err instanceof SyncQuotaError) {
+    return err.message;
+  }
+
+  const rawMessage = err instanceof Error ? err.message : String(err ?? "");
+  const lower = rawMessage.toLowerCase();
+
+  if (
+    lower.includes("max_write_operations_per_minute") ||
+    lower.includes("max_write_operations_per_hour")
+  ) {
+    return "Chrome sync rate limit reached (too many writes per minute). Please wait a moment and try again.";
+  }
+
+  if (lower.includes("quota_bytes_per_item")) {
+    return "Synced storage item size limit exceeded (8,192 bytes per item). Shorten long names or remove unused entries.";
+  }
+
+  if (lower.includes("quota_bytes") || lower.includes("quota")) {
+    return "Chrome synced storage quota exceeded (102,400 bytes max). Remove some games before adding or importing more.";
+  }
+
+  return rawMessage || "Failed to save changes to Chrome synced storage.";
+}
+
+let syncLockChain: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes read-modify-write operations on `chrome.storage.sync` in-process
+ * so concurrent updates cannot clobber each other.
+ */
+export function withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = syncLockChain.then(fn, fn);
+  syncLockChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
 
 const utf8Encoder = new TextEncoder();
 
@@ -33,6 +109,39 @@ function shardKey(index: number): string {
 
 function utf8ByteLength(value: string): number {
   return utf8Encoder.encode(value).byteLength;
+}
+
+export function sanitizeGamePreference(entry: GamePreference): GamePreference {
+  const key = entry.key.trim().slice(0, MAX_KEY_LENGTH);
+  const displayName = entry.displayName.trim().slice(0, MAX_DISPLAY_NAME_LENGTH);
+
+  const sanitized: GamePreference = {
+    key,
+    displayName: displayName || key,
+    status: entry.status,
+    updatedAt:
+      typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt)
+        ? entry.updatedAt
+        : Date.now()
+  };
+
+  if (typeof entry.twitchGameId === "string") {
+    const trimmedId = entry.twitchGameId
+      .trim()
+      .slice(0, MAX_TWITCH_GAME_ID_LENGTH);
+    if (trimmedId) {
+      sanitized.twitchGameId = trimmedId;
+    }
+  }
+
+  if (typeof entry.slug === "string") {
+    const trimmedSlug = entry.slug.trim().slice(0, MAX_METADATA_FIELD_LENGTH);
+    if (trimmedSlug) {
+      sanitized.slug = trimmedSlug;
+    }
+  }
+
+  return sanitized;
 }
 
 /**
@@ -48,11 +157,15 @@ export function packShards(
   }
 
   const deduped = new Map<string, GamePreference>();
-  for (const entry of entries) {
-    if (!entry || typeof entry.key !== "string" || entry.key.length === 0) {
+  for (const rawEntry of entries) {
+    if (!rawEntry || typeof rawEntry.key !== "string") {
       continue;
     }
-    deduped.set(entry.key, entry);
+    const sanitized = sanitizeGamePreference(rawEntry);
+    if (!sanitized.key) {
+      continue;
+    }
+    deduped.set(sanitized.key, sanitized);
   }
 
   const sorted = Array.from(deduped.values()).sort((a, b) =>
@@ -67,8 +180,26 @@ export function packShards(
   let current: GamePreference[] = [];
 
   for (const entry of sorted) {
+    const nextShardIndex = shards.length;
+    const keyBytes = utf8ByteLength(shardKey(nextShardIndex));
+
+    const singleSerialized = JSON.stringify([entry]);
+    const singleValueBytes = utf8ByteLength(singleSerialized);
+    if (
+      singleValueBytes > maxBytes ||
+      keyBytes + singleValueBytes >= MAX_SYNC_ITEM_BYTES
+    ) {
+      throw new SyncQuotaError(
+        `Game preference "${entry.displayName}" exceeds the Chrome sync per-item size limit.`
+      );
+    }
+
     const candidate = [...current, entry];
-    if (utf8ByteLength(JSON.stringify(candidate)) <= maxBytes) {
+    const candidateValueBytes = utf8ByteLength(JSON.stringify(candidate));
+    if (
+      candidateValueBytes <= maxBytes &&
+      keyBytes + candidateValueBytes < MAX_SYNC_ITEM_BYTES
+    ) {
       current = candidate;
       continue;
     }
@@ -77,14 +208,13 @@ export function packShards(
       shards.push(current);
     }
 
-    // If a single entry exceeds maxBytes on its own, still place it in its own
-    // shard to avoid infinite loops or silent data loss.
-    if (utf8ByteLength(JSON.stringify([entry])) <= maxBytes) {
-      current = [entry];
-    } else {
-      shards.push([entry]);
-      current = [];
+    const afterPushKeyBytes = utf8ByteLength(shardKey(shards.length));
+    if (afterPushKeyBytes + singleValueBytes >= MAX_SYNC_ITEM_BYTES) {
+      throw new SyncQuotaError(
+        `Game preference "${entry.displayName}" exceeds the Chrome sync per-item size limit.`
+      );
     }
+    current = [entry];
   }
 
   if (current.length > 0) {
@@ -115,6 +245,94 @@ export function unpackShards(
   return result;
 }
 
+function pickPreferredEntry(
+  existing: GamePreference,
+  incoming: GamePreference
+): GamePreference {
+  if (incoming.updatedAt >= existing.updatedAt) {
+    return sanitizeGamePreference({
+      ...incoming,
+      ...(!incoming.twitchGameId && existing.twitchGameId
+        ? { twitchGameId: existing.twitchGameId }
+        : {}),
+      ...(!incoming.slug && existing.slug ? { slug: existing.slug } : {})
+    });
+  }
+
+  return sanitizeGamePreference({
+    ...existing,
+    ...(!existing.twitchGameId && incoming.twitchGameId
+      ? { twitchGameId: incoming.twitchGameId }
+      : {}),
+    ...(!existing.slug && incoming.slug ? { slug: incoming.slug } : {})
+  });
+}
+
+/**
+ * Deduplicates game preference records by `key` and non-empty `twitchGameId`,
+ * keeping the entry with the newest `updatedAt` and inheriting missing metadata.
+ */
+export function dedupePreferencesByTwitchGameId(
+  entries: GamePreference[]
+): GamePreference[] {
+  const byKey = new Map<string, GamePreference>();
+  const keyByGameId = new Map<string, string>();
+
+  const removeFromMaps = (entryKey: string): void => {
+    const existing = byKey.get(entryKey);
+    if (!existing) {
+      return;
+    }
+    byKey.delete(entryKey);
+    if (
+      existing.twitchGameId &&
+      keyByGameId.get(existing.twitchGameId) === entryKey
+    ) {
+      keyByGameId.delete(existing.twitchGameId);
+    }
+  };
+
+  for (const rawEntry of entries) {
+    if (!rawEntry || typeof rawEntry.key !== "string") {
+      continue;
+    }
+    const sanitized = sanitizeGamePreference(rawEntry);
+    if (!sanitized.key) {
+      continue;
+    }
+
+    let winner = sanitized;
+    const sameKeyExisting = byKey.get(winner.key);
+    if (sameKeyExisting) {
+      winner = pickPreferredEntry(sameKeyExisting, winner);
+      removeFromMaps(sameKeyExisting.key);
+    }
+
+    if (winner.twitchGameId) {
+      const sameIdKey = keyByGameId.get(winner.twitchGameId);
+      if (sameIdKey && sameIdKey !== winner.key) {
+        const sameIdExisting = byKey.get(sameIdKey);
+        if (sameIdExisting) {
+          winner = pickPreferredEntry(sameIdExisting, winner);
+          removeFromMaps(sameIdKey);
+          const displacedSameKey = byKey.get(winner.key);
+          if (displacedSameKey) {
+            winner = pickPreferredEntry(displacedSameKey, winner);
+            removeFromMaps(displacedSameKey.key);
+          }
+        }
+      }
+    }
+
+    byKey.set(winner.key, winner);
+    if (winner.twitchGameId) {
+      keyByGameId.set(winner.twitchGameId, winner.key);
+    }
+  }
+
+  return Array.from(byKey.values());
+}
+
 function normalizeSettings(raw: unknown): ExtensionSettings {
   if (!raw || typeof raw !== "object") {
     return { ...DEFAULT_SETTINGS };
@@ -129,20 +347,19 @@ function normalizeSettings(raw: unknown): ExtensionSettings {
       typeof obj.enableNotifications === "boolean"
         ? obj.enableNotifications
         : DEFAULT_SETTINGS.enableNotifications,
-    scanIntervalMinutes:
-      typeof obj.scanIntervalMinutes === "number" &&
-      Number.isFinite(obj.scanIntervalMinutes) &&
-      obj.scanIntervalMinutes >= 0
-        ? obj.scanIntervalMinutes
-        : DEFAULT_SETTINGS.scanIntervalMinutes
+    scanIntervalMinutes: normalizeScanInterval(obj.scanIntervalMinutes)
   };
 }
 
-/**
- * Migrates legacy v0.1.0 top-level `enableFiltering` and `enableNotifications`
- * keys into `tdt_settings` when `tdt_settings` is absent.
- */
-export async function migrateLegacySettings(): Promise<ExtensionSettings> {
+export interface GameMetadataPatch {
+  key: string;
+  displayName?: string;
+  twitchGameId?: string;
+  slug?: string;
+  updatedAt?: number;
+}
+
+async function migrateLegacySettingsUnlocked(): Promise<ExtensionSettings> {
   const stored = await chrome.storage.sync.get([
     SETTINGS_KEY,
     ...LEGACY_SETTINGS_KEYS
@@ -178,6 +395,32 @@ export async function migrateLegacySettings(): Promise<ExtensionSettings> {
   return migrated;
 }
 
+async function readSettingsUnlocked(): Promise<ExtensionSettings> {
+  const stored = await chrome.storage.sync.get([
+    SETTINGS_KEY,
+    ...LEGACY_SETTINGS_KEYS
+  ]);
+
+  if (stored[SETTINGS_KEY] && typeof stored[SETTINGS_KEY] === "object") {
+    return normalizeSettings(stored[SETTINGS_KEY]);
+  }
+
+  const hasLegacy = LEGACY_SETTINGS_KEYS.some((key) => key in stored);
+  if (hasLegacy) {
+    return migrateLegacySettingsUnlocked();
+  }
+
+  return { ...DEFAULT_SETTINGS };
+}
+
+/**
+ * Migrates legacy v0.1.0 top-level `enableFiltering` and `enableNotifications`
+ * keys into `tdt_settings` when `tdt_settings` is absent.
+ */
+export async function migrateLegacySettings(): Promise<ExtensionSettings> {
+  return withSyncLock(() => migrateLegacySettingsUnlocked());
+}
+
 export async function getSettings(): Promise<ExtensionSettings> {
   const stored = await chrome.storage.sync.get([
     SETTINGS_KEY,
@@ -199,19 +442,23 @@ export async function getSettings(): Promise<ExtensionSettings> {
 export async function saveSettings(
   partial: Partial<ExtensionSettings>
 ): Promise<ExtensionSettings> {
-  const current = await getSettings();
-  const next = normalizeSettings({ ...current, ...partial });
-  await chrome.storage.sync.set({ [SETTINGS_KEY]: next });
-  return next;
+  return withSyncLock(async () => {
+    const current = await readSettingsUnlocked();
+    const next = normalizeSettings({ ...current, ...partial });
+    await chrome.storage.sync.set({ [SETTINGS_KEY]: next });
+    return next;
+  });
 }
 
 export async function resetSettings(): Promise<ExtensionSettings> {
-  const defaults = { ...DEFAULT_SETTINGS };
-  await chrome.storage.sync.set({ [SETTINGS_KEY]: defaults });
-  return defaults;
+  return withSyncLock(async () => {
+    const defaults = { ...DEFAULT_SETTINGS };
+    await chrome.storage.sync.set({ [SETTINGS_KEY]: defaults });
+    return defaults;
+  });
 }
 
-async function readGamesMeta(): Promise<GamesMeta | undefined> {
+async function readGamesMetaUnlocked(): Promise<GamesMeta | undefined> {
   const stored = await chrome.storage.sync.get(GAMES_META_KEY);
   const meta = stored[GAMES_META_KEY] as GamesMeta | undefined;
   if (
@@ -225,10 +472,10 @@ async function readGamesMeta(): Promise<GamesMeta | undefined> {
   return meta;
 }
 
-export async function getGamePreferences(): Promise<
+async function readGamePreferencesUnlocked(): Promise<
   Record<string, GamePreference>
 > {
-  const meta = await readGamesMeta();
+  const meta = await readGamesMetaUnlocked();
   if (!meta || meta.shardCount === 0) {
     return {};
   }
@@ -247,10 +494,19 @@ export async function getGamePreferences(): Promise<
   return unpackShards(shards);
 }
 
-async function writeGamePreferences(
+export async function getGamePreferences(): Promise<
+  Record<string, GamePreference>
+> {
+  return readGamePreferencesUnlocked();
+}
+
+async function writeGamePreferencesUnlocked(
   entries: GamePreference[]
 ): Promise<Record<string, GamePreference>> {
-  const prevMeta = await readGamesMeta();
+  const [prevMeta, currentSettings] = await Promise.all([
+    readGamesMetaUnlocked(),
+    readSettingsUnlocked()
+  ]);
   const prevShardCount = prevMeta?.shardCount ?? 0;
 
   const shards = packShards(entries, MAX_SHARD_BYTES);
@@ -260,11 +516,30 @@ async function writeGamePreferences(
     updatedAt: Date.now()
   };
 
+  let totalBytes =
+    utf8ByteLength(SETTINGS_KEY + JSON.stringify(currentSettings)) +
+    utf8ByteLength(GAMES_META_KEY + JSON.stringify(nextMeta));
+
   const payload: Record<string, unknown> = {
     [GAMES_META_KEY]: nextMeta
   };
   for (let i = 0; i < shards.length; i += 1) {
-    payload[shardKey(i)] = shards[i];
+    const key = shardKey(i);
+    const serialized = JSON.stringify(shards[i]);
+    const itemBytes = utf8ByteLength(key + serialized);
+    if (itemBytes >= MAX_SYNC_ITEM_BYTES) {
+      throw new SyncQuotaError(
+        `Synced storage item "${key}" exceeds the ${MAX_SYNC_ITEM_BYTES}-byte per-item limit.`
+      );
+    }
+    totalBytes += itemBytes;
+    payload[key] = shards[i];
+  }
+
+  if (totalBytes > MAX_SYNC_TOTAL_BYTES) {
+    throw new SyncQuotaError(
+      `Synced storage quota exceeded (${totalBytes} / ${MAX_SYNC_TOTAL_BYTES} bytes). Remove unused games before saving.`
+    );
   }
 
   await chrome.storage.sync.set(payload);
@@ -283,39 +558,275 @@ async function writeGamePreferences(
 export async function setGamePreference(
   entry: GamePreference
 ): Promise<Record<string, GamePreference>> {
-  const current = await getGamePreferences();
-  current[entry.key] = entry;
-  return writeGamePreferences(Object.values(current));
+  return withSyncLock(async () => {
+    const current = await readGamePreferencesUnlocked();
+    const sanitized = sanitizeGamePreference(entry);
+    if (!sanitized.key) {
+      return current;
+    }
+
+    let inheritedSlug = current[sanitized.key]?.slug;
+    if (sanitized.twitchGameId) {
+      for (const [existingKey, existingEntry] of Object.entries(current)) {
+        if (
+          existingEntry.twitchGameId === sanitized.twitchGameId &&
+          existingKey !== sanitized.key
+        ) {
+          if (!inheritedSlug && existingEntry.slug) {
+            inheritedSlug = existingEntry.slug;
+          }
+          delete current[existingKey];
+        }
+      }
+    }
+
+    current[sanitized.key] = sanitizeGamePreference({
+      ...sanitized,
+      ...(!sanitized.slug && inheritedSlug ? { slug: inheritedSlug } : {})
+    });
+    return writeGamePreferencesUnlocked(Object.values(current));
+  });
 }
 
 export async function removeGamePreference(
   key: string
 ): Promise<Record<string, GamePreference>> {
-  const current = await getGamePreferences();
-  if (!(key in current)) {
-    return current;
-  }
-  delete current[key];
-  return writeGamePreferences(Object.values(current));
+  return withSyncLock(async () => {
+    const current = await readGamePreferencesUnlocked();
+    if (!(key in current)) {
+      return current;
+    }
+    delete current[key];
+    return writeGamePreferencesUnlocked(Object.values(current));
+  });
 }
 
 export async function replaceAllGamePreferences(
   entries: GamePreference[]
 ): Promise<Record<string, GamePreference>> {
-  return writeGamePreferences(entries);
+  return withSyncLock(() => writeGamePreferencesUnlocked(entries));
 }
 
 export async function mergeGamePreferences(
   entries: GamePreference[]
 ): Promise<Record<string, GamePreference>> {
-  const current = await getGamePreferences();
-  for (const entry of entries) {
-    if (!entry || typeof entry.key !== "string" || entry.key.length === 0) {
-      continue;
+  return withSyncLock(async () => {
+    const current = await readGamePreferencesUnlocked();
+    const dedupedIncoming = dedupePreferencesByTwitchGameId(entries);
+
+    for (const incoming of dedupedIncoming) {
+      const existingByKey = current[incoming.key];
+      let existingById: GamePreference | undefined;
+      const duplicateIdKeys: string[] = [];
+      if (incoming.twitchGameId) {
+        for (const candidate of Object.values(current)) {
+          if (candidate.twitchGameId !== incoming.twitchGameId) {
+            continue;
+          }
+          if (!existingById || candidate.updatedAt > existingById.updatedAt) {
+            existingById = candidate;
+          }
+          if (candidate.key !== incoming.key) {
+            duplicateIdKeys.push(candidate.key);
+          }
+        }
+      }
+
+      if (!existingByKey && !existingById) {
+        current[incoming.key] = incoming;
+        continue;
+      }
+
+      if (existingById && existingById.key !== incoming.key) {
+        if (incoming.updatedAt >= existingById.updatedAt) {
+          for (const dupKey of duplicateIdKeys) {
+            delete current[dupKey];
+          }
+          let winner = sanitizeGamePreference({
+            ...incoming,
+            ...(!incoming.slug && existingById.slug
+              ? { slug: existingById.slug }
+              : {})
+          });
+          if (existingByKey) {
+            winner = pickPreferredEntry(existingByKey, winner);
+          }
+          current[winner.key] = winner;
+        }
+        continue;
+      }
+
+      const existing = existingByKey ?? existingById!;
+      if (incoming.updatedAt >= existing.updatedAt) {
+        current[existing.key] = sanitizeGamePreference({
+          ...incoming,
+          ...(!incoming.twitchGameId && existing.twitchGameId
+            ? { twitchGameId: existing.twitchGameId }
+            : {}),
+          ...(!incoming.slug && existing.slug ? { slug: existing.slug } : {})
+        });
+      }
     }
-    current[entry.key] = entry;
+
+    return writeGamePreferencesUnlocked(Object.values(current));
+  });
+}
+
+/**
+ * Applies metadata patches (`twitchGameId`, `slug`, and optional rename
+ * `key` / `displayName`) only to preferences that still exist in current
+ * synced storage, preventing stale scans from resurrecting deleted games
+ * and deduplicating stale keys sharing the same `twitchGameId`.
+ */
+export async function patchExistingGamePreferences(
+  patches: GameMetadataPatch[]
+): Promise<Record<string, GamePreference>> {
+  if (patches.length === 0) {
+    return getGamePreferences();
   }
-  return writeGamePreferences(Object.values(current));
+
+  return withSyncLock(async () => {
+    const current = await readGamePreferencesUnlocked();
+    let changed = false;
+
+    for (const patch of patches) {
+      if (!patch || typeof patch.key !== "string") {
+        continue;
+      }
+
+      const trimmedPatchKey = patch.key.trim().slice(0, MAX_KEY_LENGTH);
+      if (!trimmedPatchKey) {
+        continue;
+      }
+
+      const normalizedPatchGameId =
+        typeof patch.twitchGameId === "string"
+          ? patch.twitchGameId.trim().slice(0, MAX_TWITCH_GAME_ID_LENGTH)
+          : "";
+
+      const matchingEntries: GamePreference[] = [];
+      const seenKeys = new Set<string>();
+      if (normalizedPatchGameId) {
+        for (const entry of Object.values(current)) {
+          if (entry.twitchGameId === normalizedPatchGameId) {
+            matchingEntries.push(entry);
+            seenKeys.add(entry.key);
+          }
+        }
+      }
+
+      const keyMatch = current[trimmedPatchKey];
+      if (
+        keyMatch &&
+        !seenKeys.has(keyMatch.key) &&
+        (!normalizedPatchGameId ||
+          !keyMatch.twitchGameId ||
+          keyMatch.twitchGameId === normalizedPatchGameId)
+      ) {
+        matchingEntries.push(keyMatch);
+      }
+
+      let target: GamePreference | undefined;
+      for (const candidate of matchingEntries) {
+        if (!target) {
+          target = candidate;
+          continue;
+        }
+        if (candidate.updatedAt > target.updatedAt) {
+          target = candidate;
+        } else if (
+          candidate.updatedAt === target.updatedAt &&
+          candidate.key === trimmedPatchKey &&
+          target.key !== trimmedPatchKey
+        ) {
+          target = candidate;
+        }
+      }
+
+      if (!target) {
+        continue;
+      }
+
+      const targetGameId = target.twitchGameId || normalizedPatchGameId;
+      const isRename = Boolean(
+        target.twitchGameId &&
+          normalizedPatchGameId &&
+          target.twitchGameId === normalizedPatchGameId &&
+          trimmedPatchKey !== target.key
+      );
+
+      const finalKey = isRename ? trimmedPatchKey : target.key;
+      const nextDisplayName =
+        isRename && typeof patch.displayName === "string" && patch.displayName.trim()
+          ? patch.displayName.trim().slice(0, MAX_DISPLAY_NAME_LENGTH)
+          : target.displayName;
+
+      const nextGameId =
+        !target.twitchGameId && normalizedPatchGameId
+          ? normalizedPatchGameId
+          : undefined;
+      const nextSlug =
+        typeof patch.slug === "string" &&
+        patch.slug.trim() &&
+        (!target.slug || isRename)
+          ? patch.slug.trim().slice(0, MAX_METADATA_FIELD_LENGTH)
+          : undefined;
+
+      const duplicateKeys: string[] = [];
+      if (targetGameId) {
+        for (const [existingKey, existingEntry] of Object.entries(current)) {
+          if (
+            existingEntry.twitchGameId === targetGameId &&
+            existingKey !== finalKey
+          ) {
+            duplicateKeys.push(existingKey);
+          }
+        }
+      }
+
+      if (
+        !isRename &&
+        !nextGameId &&
+        !nextSlug &&
+        duplicateKeys.length === 0
+      ) {
+        continue;
+      }
+
+      const inheritedSlug =
+        nextSlug ??
+        target.slug ??
+        duplicateKeys
+          .map((dupKey) => current[dupKey]?.slug)
+          .find((slug): slug is string => Boolean(slug));
+
+      for (const dupKey of duplicateKeys) {
+        delete current[dupKey];
+      }
+      if (isRename) {
+        delete current[target.key];
+      }
+
+      current[finalKey] = sanitizeGamePreference({
+        ...target,
+        key: finalKey,
+        displayName: nextDisplayName,
+        ...(nextGameId ? { twitchGameId: nextGameId } : {}),
+        ...(inheritedSlug ? { slug: inheritedSlug } : {}),
+        updatedAt:
+          typeof patch.updatedAt === "number" && Number.isFinite(patch.updatedAt)
+            ? patch.updatedAt
+            : Date.now()
+      });
+      changed = true;
+    }
+
+    if (!changed) {
+      return current;
+    }
+
+    return writeGamePreferencesUnlocked(Object.values(current));
+  });
 }
 
 export async function getCampaignCache(): Promise<CampaignCache | null> {
