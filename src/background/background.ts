@@ -14,10 +14,11 @@ import {
   getNotifiedCampaignIds,
   getSettings,
   markCampaignsNotified,
-  mergeGamePreferences,
   migrateLegacySettings,
   onStorageChanged,
-  saveCampaignCache
+  patchExistingGamePreferences,
+  saveCampaignCache,
+  type GameMetadataPatch
 } from "../shared/storage";
 import {
   TwitchGqlError,
@@ -79,7 +80,7 @@ async function backfillGameMetadata(
   campaigns: CampaignSnapshot[],
   prefs: Record<string, GamePreference>
 ): Promise<Record<string, GamePreference>> {
-  const pendingUpdates = new Map<string, GamePreference>();
+  const pendingPatches = new Map<string, GameMetadataPatch>();
 
   for (const campaign of campaigns) {
     const matched = matchGamePreference(
@@ -90,27 +91,37 @@ async function backfillGameMetadata(
       continue;
     }
 
-    const base = pendingUpdates.get(matched.key) ?? matched;
-    const needsGameId = Boolean(!base.twitchGameId && campaign.gameId);
-    const needsSlug = Boolean(!base.slug && campaign.gameSlug);
+    const existingPatch = pendingPatches.get(matched.key);
+    const hasGameId = Boolean(matched.twitchGameId || existingPatch?.twitchGameId);
+    const hasSlug = Boolean(matched.slug || existingPatch?.slug);
+    const needsGameId = Boolean(!hasGameId && campaign.gameId);
+    const needsSlug = Boolean(!hasSlug && campaign.gameSlug);
 
     if (!needsGameId && !needsSlug) {
       continue;
     }
 
-    pendingUpdates.set(matched.key, {
-      ...base,
-      ...(needsGameId ? { twitchGameId: campaign.gameId } : {}),
-      ...(needsSlug ? { slug: campaign.gameSlug } : {}),
+    pendingPatches.set(matched.key, {
+      key: matched.key,
+      ...(existingPatch?.twitchGameId
+        ? { twitchGameId: existingPatch.twitchGameId }
+        : needsGameId
+          ? { twitchGameId: campaign.gameId }
+          : {}),
+      ...(existingPatch?.slug
+        ? { slug: existingPatch.slug }
+        : needsSlug
+          ? { slug: campaign.gameSlug }
+          : {}),
       updatedAt: Date.now()
     });
   }
 
-  if (pendingUpdates.size === 0) {
+  if (pendingPatches.size === 0) {
     return prefs;
   }
 
-  return mergeGamePreferences(Array.from(pendingUpdates.values()));
+  return patchExistingGamePreferences(Array.from(pendingPatches.values()));
 }
 
 async function notifyNewActiveCampaigns(

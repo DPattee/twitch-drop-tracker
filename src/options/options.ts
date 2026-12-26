@@ -4,6 +4,7 @@ import {
   GAMES_META_KEY,
   GAMES_SHARD_PREFIX,
   SETTINGS_KEY,
+  formatStorageErrorMessage,
   getCampaignCache,
   getGamePreferences,
   getSettings,
@@ -275,9 +276,18 @@ function hideUndoBanner(): void {
 
 async function handleRemoveGame(entry: GamePreference): Promise<void> {
   const snapshot: GamePreference = { ...entry };
-  gamePrefs = await removeGamePreference(entry.key);
-  showUndoBanner(snapshot);
-  renderGameLists();
+  try {
+    gamePrefs = await removeGamePreference(entry.key);
+    showUndoBanner(snapshot);
+    renderGameLists();
+  } catch (err) {
+    setFeedback(
+      addGameFeedback,
+      formatStorageErrorMessage(err),
+      "error",
+      "add"
+    );
+  }
 }
 
 async function handleMoveGame(
@@ -289,11 +299,20 @@ async function handleMoveGame(
     status: targetStatus,
     updatedAt: Date.now()
   };
-  gamePrefs = await setGamePreference(updated);
-  if (lastRemoved && lastRemoved.key === entry.key) {
-    hideUndoBanner();
+  try {
+    gamePrefs = await setGamePreference(updated);
+    if (lastRemoved && lastRemoved.key === entry.key) {
+      hideUndoBanner();
+    }
+    renderGameLists();
+  } catch (err) {
+    setFeedback(
+      addGameFeedback,
+      formatStorageErrorMessage(err),
+      "error",
+      "add"
+    );
   }
-  renderGameLists();
 }
 
 function createEmptyState(text: string): HTMLDivElement {
@@ -453,9 +472,10 @@ async function handleAutoSaveSetting(
     currentSettings = await saveSettings(partial);
     flashSaveIndicator();
   } catch (err) {
+    applySettingsToForm(currentSettings);
     setFeedback(
       backupFeedback,
-      `Failed to save settings: ${err instanceof Error ? err.message : String(err)}`,
+      `Failed to save settings: ${formatStorageErrorMessage(err)}`,
       "error",
       "backup"
     );
@@ -492,7 +512,17 @@ async function handleAddGame(status: GamePreferenceStatus): Promise<void> {
     entry.slug = existing.slug;
   }
 
-  gamePrefs = await setGamePreference(entry);
+  try {
+    gamePrefs = await setGamePreference(entry);
+  } catch (err) {
+    setFeedback(
+      addGameFeedback,
+      formatStorageErrorMessage(err),
+      "error",
+      "add"
+    );
+    return;
+  }
 
   if (lastRemoved && lastRemoved.key === key) {
     hideUndoBanner();
@@ -667,7 +697,7 @@ async function handleImportFile(file: File): Promise<void> {
   } catch (err) {
     setFeedback(
       backupFeedback,
-      `Import failed: ${err instanceof Error ? err.message : String(err)}`,
+      `Import failed: ${formatStorageErrorMessage(err)}`,
       "error",
       "backup"
     );
@@ -729,11 +759,20 @@ function wireEvents(): void {
       hideUndoBanner();
       return;
     }
-    const entryToRestore = lastRemoved;
-    hideUndoBanner();
+    const entryToRestore = { ...lastRemoved };
     void (async () => {
-      gamePrefs = await setGamePreference(entryToRestore);
-      renderGameLists();
+      try {
+        gamePrefs = await setGamePreference(entryToRestore);
+        hideUndoBanner();
+        renderGameLists();
+      } catch (err) {
+        setFeedback(
+          addGameFeedback,
+          formatStorageErrorMessage(err),
+          "error",
+          "add"
+        );
+      }
     })();
   });
 
@@ -759,9 +798,18 @@ function wireEvents(): void {
 
   resetSettingsBtn?.addEventListener("click", () => {
     void (async () => {
-      const defaults = await resetSettings();
-      applySettingsToForm(defaults);
-      setFeedback(backupFeedback, "Defaults restored.", "success", "backup");
+      try {
+        const defaults = await resetSettings();
+        applySettingsToForm(defaults);
+        setFeedback(backupFeedback, "Defaults restored.", "success", "backup");
+      } catch (err) {
+        setFeedback(
+          backupFeedback,
+          `Failed to restore defaults: ${formatStorageErrorMessage(err)}`,
+          "error",
+          "backup"
+        );
+      }
     })();
   });
 
@@ -780,13 +828,22 @@ function wireEvents(): void {
 
   clearConfirmBtn?.addEventListener("click", () => {
     void (async () => {
-      gamePrefs = await replaceAllGamePreferences([]);
-      hideUndoBanner();
-      if (clearConfirmBox) {
-        clearConfirmBox.hidden = true;
+      try {
+        gamePrefs = await replaceAllGamePreferences([]);
+        hideUndoBanner();
+        if (clearConfirmBox) {
+          clearConfirmBox.hidden = true;
+        }
+        renderGameLists();
+        setFeedback(backupFeedback, "All games cleared.", "success", "backup");
+      } catch (err) {
+        setFeedback(
+          backupFeedback,
+          `Failed to clear games: ${formatStorageErrorMessage(err)}`,
+          "error",
+          "backup"
+        );
       }
-      renderGameLists();
-      setFeedback(backupFeedback, "All games cleared.", "success", "backup");
     })();
   });
 
