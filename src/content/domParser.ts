@@ -241,12 +241,74 @@ function isValidCalendarDate(year: number, month: number, day: number): boolean 
   );
 }
 
-function parseDateParts(raw: string): ParsedDateParts | null {
-  const cleaned = raw
+function cleanDateToken(raw: string): string {
+  return raw
     .trim()
     .replace(/^(?:ends|ending|until|through|active\s+until)\s+/i, "")
     .replace(/[.,;:\s]+$/, "")
     .replace(/\s+/g, " ");
+}
+
+function isDayFirstLocale(locale?: string): boolean {
+  try {
+    const parts = new Intl.DateTimeFormat(locale).formatToParts(
+      new Date(2026, 11, 25)
+    );
+    const dayIdx = parts.findIndex((part) => part.type === "day");
+    const monthIdx = parts.findIndex((part) => part.type === "month");
+    if (dayIdx !== -1 && monthIdx !== -1) {
+      return dayIdx < monthIdx;
+    }
+  } catch {
+    try {
+      const parts = new Intl.DateTimeFormat().formatToParts(
+        new Date(2026, 11, 25)
+      );
+      const dayIdx = parts.findIndex((part) => part.type === "day");
+      const monthIdx = parts.findIndex((part) => part.type === "month");
+      if (dayIdx !== -1 && monthIdx !== -1) {
+        return dayIdx < monthIdx;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function inferSlashDayFirst(tokens: string[], locale?: string): boolean {
+  let sawDayFirst = false;
+  let sawMonthFirst = false;
+
+  for (const raw of tokens) {
+    const cleaned = cleanDateToken(raw);
+    const match = cleaned.match(SLASH_DATE_RE);
+    if (!match) {
+      continue;
+    }
+    const first = Number.parseInt(match[1], 10);
+    const second = Number.parseInt(match[2], 10);
+    if (first > 12 && second <= 12) {
+      sawDayFirst = true;
+    } else if (first <= 12 && second > 12) {
+      sawMonthFirst = true;
+    }
+  }
+
+  if (sawDayFirst && !sawMonthFirst) {
+    return true;
+  }
+  if (sawMonthFirst && !sawDayFirst) {
+    return false;
+  }
+  return isDayFirstLocale(locale);
+}
+
+function parseDateParts(
+  raw: string,
+  slashDayFirst: boolean = false
+): ParsedDateParts | null {
+  const cleaned = cleanDateToken(raw);
 
   if (!cleaned) {
     return null;
@@ -314,8 +376,27 @@ function parseDateParts(raw: string): ParsedDateParts | null {
 
   match = cleaned.match(SLASH_DATE_RE);
   if (match) {
-    const month = Number.parseInt(match[1], 10) - 1;
-    const day = Number.parseInt(match[2], 10);
+    const first = Number.parseInt(match[1], 10);
+    const second = Number.parseInt(match[2], 10);
+    let month: number;
+    let day: number;
+
+    if (first > 12 && second <= 12) {
+      day = first;
+      month = second - 1;
+    } else if (first <= 12 && second > 12) {
+      month = first - 1;
+      day = second;
+    } else if (first > 12 && second > 12) {
+      return null;
+    } else if (slashDayFirst) {
+      day = first;
+      month = second - 1;
+    } else {
+      month = first - 1;
+      day = second;
+    }
+
     let year: number | undefined;
     if (match[3]) {
       const rawYear = Number.parseInt(match[3], 10);
@@ -340,15 +421,35 @@ function parseDateParts(raw: string): ParsedDateParts | null {
   return null;
 }
 
-function buildUtcTimestamp(parts: ParsedDateParts, year: number): number | null {
+function buildTimestamp(parts: ParsedDateParts, year: number): number | null {
   if (!isValidCalendarDate(year, parts.month, parts.day)) {
     return null;
   }
-  const offsetMinutes = parts.tzOffsetMinutes ?? 0;
-  return (
-    Date.UTC(year, parts.month, parts.day, parts.hour, parts.minute, parts.second) -
-    offsetMinutes * 60 * 1000
+  if (parts.tzOffsetMinutes !== null) {
+    return (
+      Date.UTC(
+        year,
+        parts.month,
+        parts.day,
+        parts.hour,
+        parts.minute,
+        parts.second
+      ) -
+      parts.tzOffsetMinutes * 60 * 1000
+    );
+  }
+  const localDate = new Date(
+    year,
+    parts.month,
+    parts.day,
+    parts.hour,
+    parts.minute,
+    parts.second
   );
+  if (year >= 0 && year < 100) {
+    localDate.setFullYear(year);
+  }
+  return localDate.getTime();
 }
 
 function resolveYearForParts(
@@ -361,8 +462,9 @@ function resolveYearForParts(
   }
 
   const refDate = new Date(referenceNowMs);
-  const refYear = refDate.getUTCFullYear();
-  const refMonth = refDate.getUTCMonth();
+  const useLocal = endParts.tzOffsetMinutes === null;
+  const refYear = useLocal ? refDate.getFullYear() : refDate.getUTCFullYear();
+  const refMonth = useLocal ? refDate.getMonth() : refDate.getUTCMonth();
 
   // If the range crosses a year boundary (e.g., Dec -> Jan), infer the rollover year.
   if (startParts && startParts.month - endParts.month >= 6) {
@@ -377,7 +479,7 @@ function resolveYearForParts(
   let bestDistance = Number.POSITIVE_INFINITY;
 
   for (const candidate of candidates) {
-    const ts = buildUtcTimestamp(endParts, candidate);
+    const ts = buildTimestamp(endParts, candidate);
     if (ts === null) {
       continue;
     }
@@ -393,7 +495,8 @@ function resolveYearForParts(
 
 function parseSingleRangeSegment(
   segment: string,
-  referenceNowMs: number
+  referenceNowMs: number,
+  locale?: string
 ): string | null {
   const parts = segment
     .split(RANGE_SEPARATOR_RE)
@@ -404,18 +507,19 @@ function parseSingleRangeSegment(
     return null;
   }
 
+  const slashDayFirst = inferSlashDayFirst(parts, locale);
   let endParts: ParsedDateParts | null = null;
   let startParts: ParsedDateParts | null = null;
 
   if (parts.length >= 2) {
-    startParts = parseDateParts(parts[0]);
-    endParts = parseDateParts(parts[parts.length - 1]);
+    startParts = parseDateParts(parts[0], slashDayFirst);
+    endParts = parseDateParts(parts[parts.length - 1], slashDayFirst);
   } else {
     // Reject bare yearless slash ratios like "1/3" when not part of a range.
     if (/^\d{1,2}\/\d{1,2}$/.test(parts[0])) {
       return null;
     }
-    endParts = parseDateParts(parts[0]);
+    endParts = parseDateParts(parts[0], slashDayFirst);
   }
 
   if (!endParts) {
@@ -427,7 +531,7 @@ function parseSingleRangeSegment(
     return null;
   }
 
-  const timestamp = buildUtcTimestamp(endParts, year);
+  const timestamp = buildTimestamp(endParts, year);
   if (timestamp === null || !Number.isFinite(timestamp)) {
     return null;
   }
@@ -441,7 +545,8 @@ function parseSingleRangeSegment(
  */
 export function parseFallbackEndDate(
   text: string,
-  referenceNowMs: number = Date.now()
+  referenceNowMs: number = Date.now(),
+  options?: { locale?: string }
 ): string | null {
   if (!text || typeof text !== "string") {
     return null;
@@ -453,7 +558,11 @@ export function parseFallbackEndDate(
   }
 
   // First try parsing the string directly (handles clean date & range strings).
-  const direct = parseSingleRangeSegment(normalized, referenceNowMs);
+  const direct = parseSingleRangeSegment(
+    normalized,
+    referenceNowMs,
+    options?.locale
+  );
   if (direct) {
     return direct;
   }
@@ -464,8 +573,9 @@ export function parseFallbackEndDate(
     return null;
   }
 
+  const slashDayFirst = inferSlashDayFirst(matches, options?.locale);
   const parsedTokens = matches
-    .map((token) => parseDateParts(token))
+    .map((token) => parseDateParts(token, slashDayFirst))
     .filter((token): token is ParsedDateParts => token !== null);
 
   if (parsedTokens.length === 0) {
@@ -480,7 +590,7 @@ export function parseFallbackEndDate(
     return null;
   }
 
-  const timestamp = buildUtcTimestamp(endParts, year);
+  const timestamp = buildTimestamp(endParts, year);
   if (timestamp === null || !Number.isFinite(timestamp)) {
     return null;
   }

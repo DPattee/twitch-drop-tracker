@@ -51,6 +51,7 @@
 ### 1.2 Locked Architectural Invariants
 
 - **Hybrid data strategy:** Twitch web GraphQL API (`gql.twitch.tv/gql`) via the logged-in session cookie is primary for background Refresh, collected-item status, and exact end times. DOM parsing on `/drops/campaigns` is the fallback for row discovery, hiding, and visible end-date parsing when GQL is unavailable or the user is logged out.
+  - **DOM fallback date scope & localization:** `parseFallbackEndDate` is scoped to **English-only** month names and weekday prefixes (Twitch GQL covers all Twitch locales with ISO timestamps). When a visible DOM date string lacks an explicit timezone suffix, it resolves in the **user's local timezone** (instead of defaulting to UTC). Numeric slash dates (`A/B(/YYYY)`) disambiguate `MM/DD` vs `DD/MM` via unambiguous values (`> 12`), range-level disambiguation across start/end tokens, and finally `Intl.DateTimeFormat(locale).formatToParts(...)` day-vs-month ordering.
 - **Collected-drop definition:**
   - Evaluate **watch-time drops (`timeBasedDrops`) only**. Subscription-only / `eventBasedDrops` are excluded from collected math (`ignoredSubDropCount` is informational only).
   - A watch-time drop counts as **collected** when **any** of the following holds:
@@ -427,7 +428,7 @@ Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
   - `[NEW]` `src/content/domParser.ts`:
     - `ParsedCampaignRow` type (`rowEl`, `titleEl`, `mountEl`, `gameName`, `gameKey`, `campaignName?`, `fallbackEndAt?`).
     - `findCampaignRowElements(root: ParentNode): ParsedCampaignRow[]` — uses semantic/structural heuristics inside `main` (accordion headers/buttons with game title, box art, and date range text) avoiding volatile hashed Twitch CSS classes.
-    - `parseFallbackEndDate(text: string): string | null` — parses visible end-date ranges (e.g., `"Mon, Dec 28, 11:59 PM PST"`, locale dates) into ISO-8601 when GQL data is absent/logged out.
+    - `parseFallbackEndDate(text: string, referenceNowMs?: number, options?: { locale?: string }): string | null` — parses visible English-format end-date ranges (e.g., `"Mon, Dec 28, 11:59 PM PST"`, ISO/slash dates) into ISO-8601 UTC strings when GQL data is absent/logged out. Resolves timezone-less dates in the user's local timezone, disambiguates `MM/DD` vs `DD/MM` slash dates (unambiguous `> 12`, range-level consistency, then `Intl.DateTimeFormat(locale).formatToParts(...)`), and documents English-only month/weekday fallback scope (Twitch GQL covers all Twitch locales).
   - `[NEW]` `src/content/content.ts`
   - `[DELETE]` `src/content.js`
   - `[NEW]` `src/content/content.css`

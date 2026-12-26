@@ -36,16 +36,48 @@ describe("parseFallbackEndDate", () => {
     );
   });
 
-  it("handles explicit year formats including slash and en-dash ranges", () => {
+  it("handles explicit year formats including slash and en-dash ranges in local time", () => {
     expect(parseFallbackEndDate("Dec 21 – Dec 28, 2026", refNow)).toBe(
-      "2026-12-28T23:59:59.000Z"
+      new Date(2026, 11, 28, 23, 59, 59).toISOString()
     );
     expect(parseFallbackEndDate("12/21/2026 - 12/28/2026", refNow)).toBe(
-      "2026-12-28T23:59:59.000Z"
+      new Date(2026, 11, 28, 23, 59, 59).toISOString()
     );
     expect(parseFallbackEndDate("2026-12-21 - 2026-12-28", refNow)).toBe(
-      "2026-12-28T23:59:59.000Z"
+      new Date(2026, 11, 28, 23, 59, 59).toISOString()
     );
+  });
+
+  it("resolves timezone-less timestamps in local time while honoring explicit UTC suffixes", () => {
+    expect(parseFallbackEndDate("Dec 28, 2026 11:59 PM", refNow)).toBe(
+      new Date(2026, 11, 28, 23, 59, 0).toISOString()
+    );
+    expect(parseFallbackEndDate("Dec 28, 2026 11:59 PM UTC", refNow)).toBe(
+      "2026-12-28T23:59:00.000Z"
+    );
+  });
+
+  it("disambiguates DD/MM vs MM/DD slash dates by value, range context, and locale", () => {
+    // Unambiguous DD/MM (day > 12)
+    expect(parseFallbackEndDate("21/12/2026 - 28/12/2026", refNow)).toBe(
+      new Date(2026, 11, 28, 23, 59, 59).toISOString()
+    );
+
+    // Range-disambiguated DD/MM (15/12 proves day-first across range)
+    expect(parseFallbackEndDate("05/12/2026 - 15/12/2026", refNow)).toBe(
+      new Date(2026, 11, 15, 23, 59, 59).toISOString()
+    );
+    expect(parseFallbackEndDate("15/11/2026 - 05/12/2026", refNow)).toBe(
+      new Date(2026, 11, 5, 23, 59, 59).toISOString()
+    );
+
+    // Ambiguous slash dates guarded by locale day-vs-month ordering
+    expect(
+      parseFallbackEndDate("05/06/2026", refNow, { locale: "en-US" })
+    ).toBe(new Date(2026, 4, 6, 23, 59, 59).toISOString());
+    expect(
+      parseFallbackEndDate("05/06/2026", refNow, { locale: "en-GB" })
+    ).toBe(new Date(2026, 5, 5, 23, 59, 59).toISOString());
   });
 
   it("infers year rollover cleanly for yearless Dec -> Jan ranges", () => {
@@ -73,6 +105,8 @@ describe("parseFallbackEndDate", () => {
     expect(parseFallbackEndDate("1/3 drops", refNow)).toBeNull();
     expect(parseFallbackEndDate("Watch for 2 hours", refNow)).toBeNull();
     expect(parseFallbackEndDate("Feb 30, 2026", refNow)).toBeNull();
+    expect(parseFallbackEndDate("13/13/2026", refNow)).toBeNull();
+    expect(parseFallbackEndDate("25/14/2026", refNow)).toBeNull();
     expect(parseFallbackEndDate("Not a date at all", refNow)).toBeNull();
   });
 });
@@ -141,7 +175,9 @@ describe("findCampaignRowElements", () => {
     expect(rows[1].gameName).toBe("Tom Clancy’s Rainbow Six® Siege");
     expect(rows[1].gameKey).toBe("tom clancys rainbow six siege");
     expect(rows[1].campaignName).toBe("Winter Event");
-    expect(rows[1].fallbackEndAt).toBe("2026-12-30T23:59:59.000Z");
+    expect(rows[1].fallbackEndAt).toBe(
+      new Date(2026, 11, 30, 23, 59, 59).toISOString()
+    );
     expect(rows[1].mountEl.tagName).not.toBe("BUTTON");
     expect(rows[1].mountEl.closest("button")).toBeNull();
     expect(rows[1].rowEl.getAttribute("data-testid")).toBe("row-2");
