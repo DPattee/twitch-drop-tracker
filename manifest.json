@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Twitch Drop Tracker",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Filter Twitch Drops campaigns and get notified when followed games have active drops.",
   "permissions": [
     "storage",
