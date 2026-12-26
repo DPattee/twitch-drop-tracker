@@ -27,6 +27,7 @@ import type {
 
 const TWITCH_ORIGIN = "https://www.twitch.tv/";
 const TWITCH_LOGIN_URL = "https://www.twitch.tv/login";
+export const TIMESTAMP_REFRESH_INTERVAL_MS = 30_000;
 
 type TabState = "not_twitch" | "needs_reload" | "other_twitch" | "campaigns";
 
@@ -251,7 +252,7 @@ function createPill(text: string, variantClass?: string): HTMLSpanElement {
   return pill;
 }
 
-function createCampaignCard(
+export function createCampaignCard(
   item: EvaluatedCampaign,
   prefs: Record<string, GamePreference>
 ): HTMLDivElement {
@@ -262,8 +263,6 @@ function createCampaignCard(
 
   const card = document.createElement("div");
   card.className = "campaign-card";
-  card.setAttribute("role", "button");
-  card.tabIndex = 0;
 
   if (item.shouldGlowExpiring) {
     card.classList.add("tdt-glow-expiring");
@@ -272,8 +271,9 @@ function createCampaignCard(
     card.classList.add("tdt-dimmed");
   }
 
-  const main = document.createElement("div");
-  main.className = "campaign-card-main";
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = "campaign-card-trigger";
 
   const gameTitle = document.createElement("div");
   gameTitle.className = "campaign-game";
@@ -281,7 +281,7 @@ function createCampaignCard(
     gameTitle.classList.add("tdt-glow-followed");
   }
   gameTitle.textContent = item.campaign.gameName;
-  main.appendChild(gameTitle);
+  trigger.appendChild(gameTitle);
 
   const campaignName = item.campaign.name.trim();
   if (
@@ -291,20 +291,34 @@ function createCampaignCard(
     const subtitle = document.createElement("div");
     subtitle.className = "campaign-name";
     subtitle.textContent = campaignName;
-    main.appendChild(subtitle);
+    trigger.appendChild(subtitle);
   }
 
   const pillsRow = document.createElement("div");
   pillsRow.className = "campaign-pills";
 
   if (item.shouldDim) {
-    pillsRow.appendChild(createPill("Collected", "tdt-pill-collected"));
+    if (item.unclaimedEarnedWatchDrops > 0) {
+      pillsRow.appendChild(createPill("Ready to claim", "tdt-pill-claim"));
+    } else {
+      pillsRow.appendChild(createPill("Collected", "tdt-pill-collected"));
+    }
   } else {
     if (item.shouldGlowExpiring || item.isEndingSoon) {
+      const urgentText =
+        item.msRemaining <= 0
+          ? "Ended"
+          : `Ends in ${formatTimeRemaining(item.msRemaining)}`;
+      const urgentPill = createPill(urgentText, "tdt-pill-urgent");
+      urgentPill.setAttribute("data-tdt-end-at", item.campaign.endAt);
+      pillsRow.appendChild(urgentPill);
+    }
+
+    if (item.unclaimedEarnedWatchDrops > 0) {
       pillsRow.appendChild(
         createPill(
-          `Ends in ${formatTimeRemaining(item.msRemaining)}`,
-          "tdt-pill-urgent"
+          `${item.unclaimedEarnedWatchDrops} ready to claim`,
+          "tdt-pill-claim"
         )
       );
     }
@@ -319,38 +333,24 @@ function createCampaignCard(
   }
 
   if (pillsRow.childElementCount > 0) {
-    main.appendChild(pillsRow);
+    trigger.appendChild(pillsRow);
   }
+
+  trigger.addEventListener("click", () => {
+    void chrome.runtime.sendMessage({
+      type: "FOCUS_OR_OPEN_CAMPAIGNS",
+      gameKey: item.campaign.gameKey,
+      campaignId: item.campaign.id
+    });
+  });
 
   const watchBtn = document.createElement("button");
   watchBtn.type = "button";
   watchBtn.className = "watch-btn";
   watchBtn.textContent = "Watch";
   watchBtn.title = `Watch Drops-enabled ${item.campaign.gameName} streams`;
-  watchBtn.addEventListener("click", (event) => {
-    event.stopPropagation();
+  watchBtn.addEventListener("click", () => {
     void chrome.tabs.create({ url: buildWatchUrl(item, matchedPref) });
-  });
-  watchBtn.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.stopPropagation();
-    }
-  });
-
-  const openCampaign = (): void => {
-    void chrome.runtime.sendMessage({
-      type: "FOCUS_OR_OPEN_CAMPAIGNS",
-      gameKey: item.campaign.gameKey,
-      campaignId: item.campaign.id
-    });
-  };
-
-  card.addEventListener("click", openCampaign);
-  card.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      openCampaign();
-    }
   });
 
   const aside = document.createElement("div");
@@ -371,7 +371,7 @@ function createCampaignCard(
 
   aside.appendChild(watchBtn);
 
-  card.append(main, aside);
+  card.append(trigger, aside);
   return card;
 }
 
@@ -429,6 +429,42 @@ function renderCampaigns(
   campaignsList.replaceChildren(fragment);
 }
 
+export function refreshRelativeTimestamps(nowMs: number = Date.now()): void {
+  if (lastUpdatedEl) {
+    const rawFetchedAt = lastUpdatedEl.getAttribute("data-tdt-fetched-at");
+    const fetchedAt = rawFetchedAt ? Number(rawFetchedAt) : 0;
+    const nextLastUpdated =
+      Number.isFinite(fetchedAt) && fetchedAt > 0
+        ? `Last updated ${formatRelativeTime(fetchedAt, nowMs)}`
+        : "Never scanned";
+    if (lastUpdatedEl.textContent !== nextLastUpdated) {
+      lastUpdatedEl.textContent = nextLastUpdated;
+    }
+  }
+
+  if (campaignsList) {
+    const timePills = campaignsList.querySelectorAll<HTMLElement>("[data-tdt-end-at]");
+    for (const pill of timePills) {
+      const endAt = pill.getAttribute("data-tdt-end-at");
+      if (!endAt) {
+        continue;
+      }
+      const parsedEnd = Date.parse(endAt);
+      if (!Number.isFinite(parsedEnd)) {
+        continue;
+      }
+      const remainingMs = parsedEnd - nowMs;
+      const nextText =
+        remainingMs <= 0
+          ? "Ended"
+          : `Ends in ${formatTimeRemaining(remainingMs)}`;
+      if (pill.textContent !== nextText) {
+        pill.textContent = nextText;
+      }
+    }
+  }
+}
+
 async function renderDataState(): Promise<void> {
   const [settings, prefs, cache] = await Promise.all([
     getSettings(),
@@ -440,10 +476,12 @@ async function renderDataState(): Promise<void> {
   setBadge(notificationsBadge, settings.enableNotifications);
 
   if (lastUpdatedEl) {
-    lastUpdatedEl.textContent =
-      cache && cache.fetchedAt > 0
-        ? `Last updated ${formatRelativeTime(cache.fetchedAt)}`
-        : "Never scanned";
+    if (cache && cache.fetchedAt > 0) {
+      lastUpdatedEl.setAttribute("data-tdt-fetched-at", String(cache.fetchedAt));
+    } else {
+      lastUpdatedEl.removeAttribute("data-tdt-fetched-at");
+    }
+    refreshRelativeTimestamps();
   }
 
   renderBanner(cache);
@@ -602,9 +640,21 @@ const unsubscribeStorage = onStorageChanged((_changes, areaName) => {
   }
 });
 
-window.addEventListener("pagehide", () => {
+let timestampRefreshTimer: ReturnType<typeof setInterval> | null =
+  window.setInterval(() => {
+    refreshRelativeTimestamps();
+  }, TIMESTAMP_REFRESH_INTERVAL_MS);
+
+function cleanupPopup(): void {
   unsubscribeStorage();
-});
+  if (timestampRefreshTimer !== null) {
+    window.clearInterval(timestampRefreshTimer);
+    timestampRefreshTimer = null;
+  }
+}
+
+window.addEventListener("pagehide", cleanupPopup);
+window.addEventListener("unload", cleanupPopup);
 
 void renderDataState();
 void checkActiveTabStatus();

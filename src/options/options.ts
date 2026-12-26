@@ -1,4 +1,9 @@
-import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
+import type { RefreshCampaignsResponse } from "../shared/messages";
+import {
+  formatRelativeTime,
+  matchGamePreference,
+  normalizeGameKey
+} from "../shared/normalize";
 import {
   GAMES_META_KEY,
   GAMES_SHARD_PREFIX,
@@ -62,6 +67,12 @@ const followedCount = document.getElementById("followed-count") as HTMLSpanEleme
 const ignoredCount = document.getElementById("ignored-count") as HTMLSpanElement | null;
 const followedList = document.getElementById("followed-list") as HTMLDivElement | null;
 const ignoredList = document.getElementById("ignored-list") as HTMLDivElement | null;
+const cacheStatusText = document.getElementById(
+  "cache-status-text"
+) as HTMLSpanElement | null;
+const refreshCampaignsBtn = document.getElementById(
+  "refresh-campaigns-btn"
+) as HTMLButtonElement | null;
 
 const exportBtn = document.getElementById("export-btn") as HTMLButtonElement | null;
 const importBtn = document.getElementById("import-btn") as HTMLButtonElement | null;
@@ -89,9 +100,17 @@ let currentSettings: ExtensionSettings = {
   enableNotifications: false,
   scanIntervalMinutes: 30
 };
+interface UndoStep {
+  label: string;
+  entries: GamePreference[];
+}
+
 let gamePrefs: Record<string, GamePreference> = {};
 let campaignCache: CampaignCache | null = null;
-let lastRemoved: GamePreference | null = null;
+const undoStack: UndoStep[] = [];
+let isUndoing = false;
+let isRefreshingCampaigns = false;
+let transientCacheError: string | null = null;
 
 let saveIndicatorTimer: ReturnType<typeof setTimeout> | null = null;
 let addFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -247,31 +266,98 @@ function matchesSearch(
   return false;
 }
 
-function showUndoBanner(entry: GamePreference): void {
-  lastRemoved = { ...entry };
+function renderCacheStatus(nowMs: number = Date.now()): void {
+  if (!cacheStatusText) {
+    return;
+  }
+
+  cacheStatusText.classList.remove("is-ok", "is-warning", "is-error");
+
+  if (transientCacheError) {
+    cacheStatusText.textContent = transientCacheError;
+    cacheStatusText.classList.add("is-error");
+    return;
+  }
+
+  if (!campaignCache) {
+    cacheStatusText.textContent =
+      "Active drop badges: Not scanned yet. Click Refresh to check Twitch Drops.";
+    return;
+  }
+
+  if (campaignCache.authState === "logged_out") {
+    cacheStatusText.textContent =
+      "Twitch: Logged out — log in to twitch.tv to detect active drops.";
+    cacheStatusText.classList.add("is-warning");
+    return;
+  }
+
+  if (campaignCache.authState === "error") {
+    const errMsg = campaignCache.errorMessage?.trim() || "Refresh failed";
+    cacheStatusText.textContent =
+      campaignCache.fetchedAt > 0
+        ? `Twitch scan error (${errMsg}) · Cached ${formatRelativeTime(campaignCache.fetchedAt, nowMs)}`
+        : `Twitch scan error: ${errMsg}`;
+    cacheStatusText.classList.add("is-error");
+    return;
+  }
+
+  if (campaignCache.fetchedAt > 0) {
+    cacheStatusText.textContent = `Twitch connected · Last scanned ${formatRelativeTime(campaignCache.fetchedAt, nowMs)}`;
+    cacheStatusText.classList.add("is-ok");
+  } else {
+    cacheStatusText.textContent = "Twitch connected · Not scanned yet.";
+  }
+}
+
+function updateUndoBanner(): void {
+  const top = undoStack[undoStack.length - 1];
+  if (!top) {
+    if (undoBanner) {
+      undoBanner.hidden = true;
+    }
+    if (undoText) {
+      undoText.textContent = "";
+    }
+    return;
+  }
+
   if (undoText) {
-    undoText.textContent = `Removed ${entry.displayName}.`;
+    undoText.textContent = top.label;
   }
   if (undoBanner) {
     undoBanner.hidden = false;
   }
 }
 
-function hideUndoBanner(): void {
-  lastRemoved = null;
-  if (undoBanner) {
-    undoBanner.hidden = true;
+function pushUndoStep(step: UndoStep): void {
+  undoStack.push(step);
+  updateUndoBanner();
+}
+
+function clearUndoStack(): void {
+  undoStack.length = 0;
+  updateUndoBanner();
+}
+
+function pruneKeyFromUndoStack(key: string): void {
+  for (let i = undoStack.length - 1; i >= 0; i -= 1) {
+    const step = undoStack[i];
+    if (step.entries.length === 1 && step.entries[0].key === key) {
+      undoStack.splice(i, 1);
+    }
   }
-  if (undoText) {
-    undoText.textContent = "";
-  }
+  updateUndoBanner();
 }
 
 async function handleRemoveGame(entry: GamePreference): Promise<void> {
   const snapshot: GamePreference = { ...entry };
   try {
     gamePrefs = await removeGamePreference(entry.key);
-    showUndoBanner(snapshot);
+    pushUndoStep({
+      label: `Removed ${snapshot.displayName}.`,
+      entries: [snapshot]
+    });
     renderGameLists();
   } catch (err) {
     setFeedback(
@@ -294,9 +380,7 @@ async function handleMoveGame(
   };
   try {
     gamePrefs = await setGamePreference(updated);
-    if (lastRemoved && lastRemoved.key === entry.key) {
-      hideUndoBanner();
-    }
+    pruneKeyFromUndoStack(entry.key);
     renderGameLists();
   } catch (err) {
     setFeedback(
@@ -525,13 +609,9 @@ async function handleAddGame(status: GamePreferenceStatus): Promise<void> {
     return;
   }
 
-  if (
-    lastRemoved &&
-    (lastRemoved.key === key ||
-      (existing && lastRemoved.key === existing.key) ||
-      (resolvedGameId && lastRemoved.twitchGameId === resolvedGameId))
-  ) {
-    hideUndoBanner();
+  pruneKeyFromUndoStack(key);
+  if (existing && existing.key !== key) {
+    pruneKeyFromUndoStack(existing.key);
   }
   if (addGameInput) {
     addGameInput.value = "";
@@ -718,6 +798,40 @@ async function handleImportFile(file: File): Promise<void> {
   }
 }
 
+async function handleRefreshCampaigns(): Promise<void> {
+  if (isRefreshingCampaigns || !refreshCampaignsBtn) {
+    return;
+  }
+
+  isRefreshingCampaigns = true;
+  transientCacheError = null;
+  refreshCampaignsBtn.disabled = true;
+  refreshCampaignsBtn.textContent = "Refreshing…";
+
+  try {
+    const response = (await chrome.runtime.sendMessage({
+      type: "REFRESH_CAMPAIGNS"
+    })) as RefreshCampaignsResponse | undefined;
+
+    if (response?.ok && response.cache) {
+      campaignCache = response.cache;
+      renderGameLists();
+    } else {
+      transientCacheError = "Failed to refresh Twitch Drops campaigns.";
+    }
+  } catch (err) {
+    transientCacheError =
+      err instanceof Error
+        ? err.message
+        : "Failed to refresh Twitch Drops campaigns.";
+  } finally {
+    isRefreshingCampaigns = false;
+    refreshCampaignsBtn.disabled = false;
+    refreshCampaignsBtn.textContent = "Refresh";
+    renderCacheStatus();
+  }
+}
+
 async function loadInitialState(): Promise<void> {
   const [settings, prefs, cache] = await Promise.all([
     getSettings(),
@@ -727,6 +841,7 @@ async function loadInitialState(): Promise<void> {
   applySettingsToForm(settings);
   gamePrefs = prefs;
   campaignCache = cache;
+  renderCacheStatus();
   renderGameLists();
 }
 
@@ -767,15 +882,21 @@ function wireEvents(): void {
   });
 
   undoBtn?.addEventListener("click", () => {
-    if (!lastRemoved) {
-      hideUndoBanner();
+    if (isUndoing) {
       return;
     }
-    const entryToRestore = { ...lastRemoved };
+    const top = undoStack[undoStack.length - 1];
+    if (!top) {
+      updateUndoBanner();
+      return;
+    }
+    isUndoing = true;
+    undoBtn.disabled = true;
     void (async () => {
       try {
-        gamePrefs = await setGamePreference(entryToRestore);
-        hideUndoBanner();
+        gamePrefs = await mergeGamePreferences(top.entries);
+        undoStack.pop();
+        updateUndoBanner();
         renderGameLists();
       } catch (err) {
         setFeedback(
@@ -784,12 +905,22 @@ function wireEvents(): void {
           "error",
           "add"
         );
+      } finally {
+        isUndoing = false;
+        undoBtn.disabled = false;
       }
     })();
   });
 
   undoDismissBtn?.addEventListener("click", () => {
-    hideUndoBanner();
+    if (isUndoing) {
+      return;
+    }
+    clearUndoStack();
+  });
+
+  refreshCampaignsBtn?.addEventListener("click", () => {
+    void handleRefreshCampaigns();
   });
 
   exportBtn?.addEventListener("click", () => {
@@ -841,8 +972,15 @@ function wireEvents(): void {
   clearConfirmBtn?.addEventListener("click", () => {
     void (async () => {
       try {
+        const snapshot = Object.values(gamePrefs).map((entry) => ({ ...entry }));
         gamePrefs = await replaceAllGamePreferences([]);
-        hideUndoBanner();
+        if (snapshot.length > 0) {
+          const noun = snapshot.length === 1 ? "game" : "games";
+          pushUndoStep({
+            label: `Cleared ${snapshot.length} ${noun}.`,
+            entries: snapshot
+          });
+        }
         if (clearConfirmBox) {
           clearConfirmBox.hidden = true;
         }
@@ -878,14 +1016,24 @@ function wireEvents(): void {
     } else if (areaName === "local" && getCampaignCacheKey() in changes) {
       void getCampaignCache().then((next) => {
         campaignCache = next;
+        transientCacheError = null;
+        renderCacheStatus();
         renderGameLists();
       });
     }
   });
 
-  window.addEventListener("beforeunload", () => {
+  const statusRefreshTimer = window.setInterval(() => {
+    renderCacheStatus();
+  }, 30_000);
+
+  const cleanupOptions = (): void => {
     unsubscribe();
-  });
+    window.clearInterval(statusRefreshTimer);
+  };
+
+  window.addEventListener("pagehide", cleanupOptions);
+  window.addEventListener("beforeunload", cleanupOptions);
 }
 
 wireEvents();

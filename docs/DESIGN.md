@@ -158,6 +158,8 @@ export interface EvaluatedCampaign {
   isActive: boolean;
   totalWatchDrops: number;
   collectedWatchDrops: number;
+  claimedWatchDrops: number;
+  unclaimedEarnedWatchDrops: number;
   hasUncollected: boolean;
   allCollected: boolean;
   msRemaining: number;
@@ -446,7 +448,9 @@ Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
     - Matches each DOM row to GQL `CampaignSnapshot`s (by `twitchGameId` / `gameKey`, disambiguating multi-campaign games by normalized `campaignName` exact/substring match, then `fallbackEndAt` proximity — smallest `|Date.parse(c.endAt) - Date.parse(row.fallbackEndAt)|` within 24 hours, breaking ties in favor of `status === "ACTIVE"` — before falling back to `ACTIVE` / first candidate), falling back to `fallbackEndAt` when GQL snapshot is missing.
     - Applies `.tdt-hidden-row` vs `.tdt-temp-revealed` (`REQ-01`, `REQ-03`).
     - Applies `.tdt-dimmed` (`REQ-08`), `.tdt-glow-followed` (`REQ-07`), `.tdt-glow-expiring` (`REQ-09`), and compact pills (`1/3 drops`, `Ends in Xh`, `Collected`, `Hidden`).
-    - Injects/updates idempotent `.tdt-row-controls` (`Follow`/`Following`, `Ignore`/`Un-ignore`) with `stopPropagation()` and `preventDefault()` (`REQ-02`). Never uses `innerHTML` for Twitch strings.
+    - Injects/updates idempotent `.tdt-row-controls` (`Follow`/`Following`, `Ignore`/`Un-ignore`) with `stopPropagation()` (covering `click`, `mousedown`, `pointerdown`, and `pointerup`) and `preventDefault()` (`REQ-02`). Never uses `innerHTML` for Twitch strings.
+    - When `.tdt-row-controls` is mounted as a sibling outside a `<button>` row, mirrors `.tdt-hidden-row`, `.tdt-temp-revealed`, and `.tdt-dimmed` onto the sibling control wrapper, and prunes orphaned `.tdt-row-controls` via `pruneOrphanedControls(activeControls, document)` when Twitch unmounts rows.
+    - Respects `@media (prefers-reduced-motion: reduce)` in `content.css` by replacing the `.tdt-focus-pulse` animation with a static ring and disabling `.tdt-dimmed` / `.tdt-btn` transitions.
   - Handles `GET_PAGE_STATUS`, `SET_TEMP_SHOW_HIDDEN`, `SCROLL_TO_GAME` (queueing `{ gameKey, campaignId, expiresAt }` into `pendingDeepLink` with a 15s TTL and returning `{ ok: true, found, queued: true }` if rows haven't rendered yet), and initial `#tdt-game=<key>&tdt-campaign=<id>` deep-link hashes:
     - `scrollToGame` unhide side effect: if the target row is currently hidden (`.tdt-hidden-row`), clears `tempOnlyFollowed` and sets `tempShowHidden = true` in memory before scrolling with `.tdt-focus-pulse`.
     - `clearDeepLinkHash` clears `#tdt-game=...` / `#tdt-campaign=...` via `window.history.replaceState` after a successful deep-link scroll so page refreshes do not re-trigger the scroll.
@@ -473,12 +477,17 @@ Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
   - **Header:** Brand + **Refresh** button (spin animation while disabled/scanning) + **Settings** button.
   - **Status & Page Controls:** Active tab status dot + text + `"Last updated Xm ago"` timestamp; conditional auth/error banner linking to `https://www.twitch.tv/login`; **"Temporarily show hidden (N)"** button toggling to **"Re-hide ignored (N)"** (disabled with hint when not on `/drops/campaigns` or `hiddenCount === 0`).
   - **Active Followed Campaigns List:** Scrollable (`max-height: 280px`) list rendered via safe DOM APIs (no `innerHTML` for game/campaign names):
+    - Valid ARIA card structure: non-interactive `<div class="campaign-card">` containing a sibling `<button type="button" class="campaign-card-trigger">` (title, subtitle, pills) and `<div class="campaign-card-aside">` (end date + `<button type="button" class="watch-btn">`), avoiding nested interactive controls.
+    - Quick link `#inventory-link` to `https://www.twitch.tv/drops/inventory` in the section header so users can claim earned drops immediately.
     - Purple `.tdt-glow-followed` on game name when uncollected (`REQ-07`).
     - Amber `.tdt-glow-expiring` card border + `Ends in Xh` pill when uncollected & `<48h` (`REQ-09`).
-    - `.tdt-dimmed` card + `Collected` pill when all watch-time drops collected (`REQ-08`).
-    - Clicking card sends `FOCUS_OR_OPEN_CAMPAIGNS` with `{ gameKey, campaignId }`.
+    - Distinguishes earned & ready-to-claim drops (`unclaimedEarnedWatchDrops > 0`, rendering `"Ready to claim"` / `"N ready to claim"` `.tdt-pill-claim` pills) from claimed drops (`"Collected"` `.tdt-pill-collected` when `allCollected && unclaimedEarnedWatchDrops === 0`) alongside `.tdt-dimmed` (`REQ-08`).
+    - Clicking `.campaign-card-trigger` sends `FOCUS_OR_OPEN_CAMPAIGNS` with `{ gameKey, campaignId }`.
     - Secondary **Watch** button opens `https://www.twitch.tv/directory/category/<slug>?filter=drops` (fallback: Twitch search URL if `slug` absent).
     - Distinct empty states: no followed games yet vs. no currently active campaigns for followed games.
+  - **Live Updates & Reduced Motion:**
+    - Refreshes `#last-updated` and card `Ends in Xh` relative timestamps in place every `30_000ms` (via `data-tdt-fetched-at` / `data-tdt-end-at` attributes without calling `replaceChildren()` on `#campaigns-list`, preserving keyboard focus) and clears the interval on `pagehide` / `unload`.
+    - Respects `@media (prefers-reduced-motion: reduce)` in `popup.css` by disabling `.spinning` animation and UI transitions.
   - **Footer:** Compact Filtering/Notifications badges + **Open Drops Campaigns** primary button.
   - Subscribes to `chrome.storage.onChanged` for live updates while open.
 - **Exit Gate Commands:**
@@ -506,10 +515,11 @@ Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
   - **Followed & Ignored Games:**
     - Search input filtering both lists live by display name.
     - Manual **Add game** input with `Add to Followed` and `Add to Ignored` buttons (normalizes key via `normalizeGameKey` and deduplicates by `twitchGameId` from `tdt_campaign_cache` / existing preferences).
+    - Cache status bar (`#cache-status-text` + `#refresh-campaigns-btn`) near `"Active drop"` badges displaying Twitch auth/last-scanned status and triggering `REFRESH_CAMPAIGNS`.
     - Responsive two-column layout (stacked on narrow screens):
       - **Followed Games (count):** display name, live `"Active drop"` badge if present in `tdt_campaign_cache`, `Un-follow` button, secondary `Move to Ignored` button.
       - **Ignored Games (count):** display name, `Un-ignore` button, secondary `Move to Followed` button.
-    - Inline **Undo** toast banner whenever a game is removed.
+    - Inline **Undo** toast banner backed by a multi-step `undoStack` supporting sequential removals and `Clear All Games` restoration.
   - **Backup & Reset:**
     - `Export JSON` (downloads `twitch-drop-tracker-backup.json` matching `BackupPayload`).
     - `Import JSON` (validates schema, clamps `scanIntervalMinutes` to `0 | 15 | 30 | 60`, deduplicates by `key`/`twitchGameId`, and merges via `mergeGamePreferences` with newest `updatedAt` winning).

@@ -1036,14 +1036,18 @@ function createControlsElement(row: ParsedCampaignRow): ControlRefs {
   controlsEl.appendChild(pillsEl);
   controlsEl.appendChild(actionsEl);
 
-  controlsEl.addEventListener("click", (event) => {
+  const stopPropagationOnly = (event: Event): void => {
     event.stopPropagation();
-  });
-  controlsEl.addEventListener("mousedown", (event) => {
-    event.stopPropagation();
-  });
+  };
+
+  controlsEl.addEventListener("click", stopPropagationOnly);
+  controlsEl.addEventListener("mousedown", stopPropagationOnly);
+  controlsEl.addEventListener("pointerdown", stopPropagationOnly);
+  controlsEl.addEventListener("pointerup", stopPropagationOnly);
 
   followBtn.addEventListener("mousedown", swallowEvent);
+  followBtn.addEventListener("pointerdown", stopPropagationOnly);
+  followBtn.addEventListener("pointerup", stopPropagationOnly);
   followBtn.addEventListener("click", (event) => {
     swallowEvent(event);
     controlsToHandlersMap.get(controlsEl)?.onToggleFollow();
@@ -1056,6 +1060,8 @@ function createControlsElement(row: ParsedCampaignRow): ControlRefs {
   });
 
   ignoreBtn.addEventListener("mousedown", swallowEvent);
+  ignoreBtn.addEventListener("pointerdown", stopPropagationOnly);
+  ignoreBtn.addEventListener("pointerup", stopPropagationOnly);
   ignoreBtn.addEventListener("click", (event) => {
     swallowEvent(event);
     controlsToHandlersMap.get(controlsEl)?.onToggleIgnore();
@@ -1193,4 +1199,21 @@ export function mountRowControls(
   refs.ignoreBtn.classList.toggle("tdt-btn-active", isIgnored);
 
   return refs.controlsEl;
+}
+
+/**
+ * Removes any `.tdt-row-controls` elements in `root` that are no longer
+ * associated with an active discovered campaign row (e.g. sibling controls
+ * left behind when Twitch unmounts `<button>` rows).
+ */
+export function pruneOrphanedControls(
+  activeControls: Set<HTMLElement>,
+  root: ParentNode = document
+): void {
+  const mountedControls = root.querySelectorAll<HTMLElement>(".tdt-row-controls");
+  for (const el of mountedControls) {
+    if (!activeControls.has(el)) {
+      el.remove();
+    }
+  }
 }

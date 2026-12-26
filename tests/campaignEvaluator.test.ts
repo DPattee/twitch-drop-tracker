@@ -79,11 +79,63 @@ describe("evaluateCampaign", () => {
 
     expect(result.totalWatchDrops).toBe(3);
     expect(result.collectedWatchDrops).toBe(3);
+    expect(result.claimedWatchDrops).toBe(1);
+    expect(result.unclaimedEarnedWatchDrops).toBe(2);
     expect(result.allCollected).toBe(true);
     expect(result.hasUncollected).toBe(false);
     expect(result.shouldDim).toBe(true);
     expect(result.shouldGlowFollowed).toBe(false);
     expect(result.shouldGlowExpiring).toBe(false);
+  });
+
+  it("distinguishes claimedWatchDrops from unclaimedEarnedWatchDrops across partial and complete campaigns", () => {
+    const partialReady = evaluateCampaign(
+      campaign({
+        watchDrops: [
+          drop({ id: "d1", isClaimed: true, isCollected: true }),
+          drop({ id: "d2", isClaimed: false, isCollected: true }),
+          drop({
+            id: "d3",
+            requiredMinutesWatched: 60,
+            currentMinutesWatched: 60,
+            isClaimed: false,
+            isCollected: false
+          }),
+          drop({
+            id: "d4",
+            requiredMinutesWatched: 60,
+            currentMinutesWatched: 30,
+            isClaimed: false,
+            isCollected: false
+          })
+        ]
+      }),
+      prefs,
+      NOW
+    );
+
+    expect(partialReady.totalWatchDrops).toBe(4);
+    expect(partialReady.collectedWatchDrops).toBe(3);
+    expect(partialReady.claimedWatchDrops).toBe(1);
+    expect(partialReady.unclaimedEarnedWatchDrops).toBe(2);
+    expect(partialReady.hasUncollected).toBe(true);
+    expect(partialReady.shouldDim).toBe(false);
+
+    const allClaimed = evaluateCampaign(
+      campaign({
+        watchDrops: [
+          drop({ id: "d1", isClaimed: true, isCollected: true }),
+          drop({ id: "d2", isClaimed: true, isCollected: false })
+        ]
+      }),
+      prefs,
+      NOW
+    );
+
+    expect(allClaimed.collectedWatchDrops).toBe(2);
+    expect(allClaimed.claimedWatchDrops).toBe(2);
+    expect(allClaimed.unclaimedEarnedWatchDrops).toBe(0);
+    expect(allClaimed.shouldDim).toBe(true);
   });
 
   it("suppresses both glows when all watch drops are collected even if ending soon", () => {

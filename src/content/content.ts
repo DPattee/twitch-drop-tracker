@@ -18,6 +18,7 @@ import type {
 import {
   findCampaignRowElements,
   mountRowControls,
+  pruneOrphanedControls,
   type ParsedCampaignRow
 } from "./domParser";
 import {
@@ -573,6 +574,7 @@ async function runReconcileLoop(): Promise<DeepLinkTarget | null> {
       const rows = findCampaignRowElements(document);
       const campaigns = cache?.campaigns ?? [];
       const usedSnapshotIds = new Set<string>();
+      const activeControls = new Set<HTMLElement>();
       const nowMs = Date.now();
 
       let nextHiddenCount = 0;
@@ -680,10 +682,27 @@ async function runReconcileLoop(): Promise<DeepLinkTarget | null> {
             }
           }
         );
+        activeControls.add(controlsEl);
         if (!row.rowEl.contains(controlsEl)) {
           controlsEl.classList.toggle("tdt-hidden-row", visibility.isHidden);
+          controlsEl.classList.toggle(
+            "tdt-temp-revealed",
+            visibility.isTempRevealed
+          );
+          controlsEl.classList.toggle(
+            "tdt-dimmed",
+            !visibility.isHidden && !visibility.isTempRevealed && shouldDim
+          );
+        } else {
+          controlsEl.classList.remove(
+            "tdt-hidden-row",
+            "tdt-temp-revealed",
+            "tdt-dimmed"
+          );
         }
       }
+
+      pruneOrphanedControls(activeControls, document);
 
       hiddenCount = nextHiddenCount;
       visibleCount = nextVisibleCount;
