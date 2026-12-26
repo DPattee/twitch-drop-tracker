@@ -16,24 +16,25 @@ This extension uses strict TypeScript, `esbuild`, and Vitest with `jsdom` (Manif
 
 ```bash
 npm install
-npm run build      # One-off production build into dist/
-npm run watch      # Rebuild dist/ on source and asset changes
-npm run typecheck  # Run strict TypeScript typechecking
-npm test           # Run Vitest unit tests
+npm run build          # Dev build into dist/ (stamped version_name + "(Dev)" label)
+npm run build:release  # Clean release build into dist/ for Chrome Web Store
+npm run watch          # Watch TS/assets and re-stamp dist/manifest.json on rebuild
+npm run typecheck      # Run strict TypeScript typechecking
+npm test               # Run Vitest unit tests
 ```
 
 ## Loading in Chrome
 
-1. Run `npm run build` to generate the `dist/` directory.
+1. Run `npm run build` to generate the `dist/` directory. (Dev builds append `(Dev)` to the extension name so they can sit side by side with a release install, and stamp `version_name` as `<version> (<short-sha>[*] • HH:MM:SS)` so each rebuild is easy to spot in `chrome://extensions`.)
 2. Open Google Chrome and navigate to `chrome://extensions`.
 3. Toggle **Developer mode** on in the top-right corner.
 4. Click **Load unpacked** and select the `dist/` directory.
-5. Click the puzzle-piece Extensions icon in Chrome's toolbar and **pin** **Twitch Drop Tracker** so its icon stays visible.
+5. Click the puzzle-piece Extensions icon in Chrome's toolbar and **pin** **Twitch Drop Tracker (Dev)** so its icon stays visible.
 6. After making code edits, rebuild (`npm run build` or leave `npm run watch` running), click the **Reload** icon on the extension card in `chrome://extensions`, and refresh any open Twitch tab so the updated content script attaches.
 
 ## Status
 
 Version `0.3.0` (Manifest V3) — **Feature-complete through Phase 5**. All core requirements (`REQ-01`–`REQ-09`) are implemented and verified, along with follow-up UX enhancements including campaign end dates in the popup, clearer per-game row controls, temporary followed-only filtering, and refreshed extension icons.
 
-- **Automated checks**: Strict TypeScript typechecking (`npm run typecheck`) and **64 passing unit/`jsdom` tests across 6 test suites** (`campaignEvaluator`, `domParser`, `normalize`, `rowVisibility`, `storage`, `twitchGql`).
+- **Automated checks**: Strict TypeScript typechecking (`npm run typecheck`) and **77 passing unit/`jsdom` tests across 7 test suites** (`campaignEvaluator`, `domParser`, `manifestVersion`, `normalize`, `rowVisibility`, `storage`, `twitchGql`).
 - **Architecture & history**: See [docs/DESIGN.md](docs/DESIGN.md) for the specification, data contracts, and phase-by-phase progress tracker.

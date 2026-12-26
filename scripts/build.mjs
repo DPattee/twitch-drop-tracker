@@ -1,12 +1,14 @@
 import esbuild from "esbuild";
-import { cpSync, existsSync, mkdirSync, rmSync, watch } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildManifest, readGitInfo } from "./manifestVersion.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const distDir = path.join(rootDir, "dist");
 const isWatch = process.argv.includes("--watch");
+const isRelease = process.argv.includes("--release");
 
 /** @type {Array<{ entryPoint: string; outfile: string; format: "esm" | "iife" }>} */
 const bundles = [
@@ -39,8 +41,33 @@ function copyFile(srcRel, destRel) {
   cpSync(src, dest);
 }
 
+function writeManifest() {
+  const pkg = JSON.parse(readFileSync(path.join(rootDir, "package.json"), "utf8"));
+  const sourceManifest = JSON.parse(readFileSync(path.join(rootDir, "manifest.json"), "utf8"));
+  const gitInfo = isRelease
+    ? { sha: null, commitCount: null, dirty: false }
+    : readGitInfo(rootDir);
+
+  const stamped = buildManifest(sourceManifest, {
+    baseVersion: pkg.version,
+    isRelease,
+    sha: gitInfo.sha,
+    commitCount: gitInfo.commitCount,
+    dirty: gitInfo.dirty
+  });
+
+  const dest = path.join(distDir, "manifest.json");
+  mkdirSync(path.dirname(dest), { recursive: true });
+  writeFileSync(dest, `${JSON.stringify(stamped, null, 2)}\n`, "utf8");
+
+  const label = stamped.version_name
+    ? `${stamped.name} | v${stamped.version} | ${stamped.version_name}`
+    : `${stamped.name} | v${stamped.version} (release)`;
+  console.log(`[build] Manifest: ${label}`);
+  return stamped;
+}
+
 function copyStaticAssets() {
-  copyFile("manifest.json", "manifest.json");
   cpSync(path.join(rootDir, "icons"), path.join(distDir, "icons"), {
     recursive: true
   });
@@ -57,9 +84,33 @@ function copyStaticAssets() {
   copyFile("src/popup/popup.css", "popup/popup.css");
   copyFile("src/options/options.html", "options/options.html");
   copyFile("src/options/options.css", "options/options.css");
+
+  writeManifest();
 }
 
-function createBuildOptions(bundle) {
+/**
+ * @param {() => void} onRebuild
+ */
+function createManifestStampPlugin(onRebuild) {
+  return {
+    name: "manifest-stamp-on-rebuild",
+    setup(build) {
+      let isFirstBuild = true;
+      build.onEnd((result) => {
+        if (result.errors.length > 0) {
+          return;
+        }
+        if (isFirstBuild) {
+          isFirstBuild = false;
+          return;
+        }
+        onRebuild();
+      });
+    }
+  };
+}
+
+function createBuildOptions(bundle, plugins = []) {
   return {
     entryPoints: [path.join(rootDir, bundle.entryPoint)],
     outfile: path.join(rootDir, bundle.outfile),
@@ -67,13 +118,15 @@ function createBuildOptions(bundle) {
     platform: "browser",
     target: "es2022",
     format: bundle.format,
-    sourcemap: isWatch,
-    logLevel: "info"
+    sourcemap: isWatch && !isRelease,
+    logLevel: "info",
+    plugins
   };
 }
 
 function watchStaticAssets() {
   const watchTargets = [
+    "package.json",
     "manifest.json",
     "icons",
     "src/popup",
@@ -114,8 +167,26 @@ async function main() {
   copyStaticAssets();
 
   if (isWatch) {
+    let stampTimer = null;
+    const scheduleManifestStamp = () => {
+      if (stampTimer) {
+        clearTimeout(stampTimer);
+      }
+      stampTimer = setTimeout(() => {
+        try {
+          writeManifest();
+        } catch (err) {
+          console.error("[build] Failed to stamp manifest:", err);
+        }
+      }, 50);
+    };
+
     const contexts = await Promise.all(
-      bundles.map((bundle) => esbuild.context(createBuildOptions(bundle)))
+      bundles.map((bundle) =>
+        esbuild.context(
+          createBuildOptions(bundle, [createManifestStampPlugin(scheduleManifestStamp)])
+        )
+      )
     );
     await Promise.all(contexts.map((ctx) => ctx.watch()));
     watchStaticAssets();
@@ -124,7 +195,11 @@ async function main() {
   }
 
   await Promise.all(bundles.map((bundle) => esbuild.build(createBuildOptions(bundle))));
-  console.log("[build] Built extension to dist/");
+  console.log(
+    isRelease
+      ? "[build] Built release extension to dist/"
+      : "[build] Built dev extension to dist/"
+  );
 }
 
 main().catch((err) => {
