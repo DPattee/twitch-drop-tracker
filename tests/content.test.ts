@@ -7,7 +7,11 @@ import {
   SETTINGS_KEY,
   packShards
 } from "../src/shared/storage";
-import type { CampaignCache, GamePreference } from "../src/shared/types";
+import type {
+  CampaignCache,
+  CampaignSnapshot,
+  GamePreference
+} from "../src/shared/types";
 
 type StorageChangeListener = (
   changes: Record<string, chrome.storage.StorageChange>,
@@ -820,5 +824,493 @@ describe("content script SPA route detection & MutationObserver lifecycle", () =
     // Calling cleanupContentScript() again is idempotent.
     content.cleanupContentScript();
     expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not apply focus pulse or schedule pulse timer if navigating off /drops/campaigns mid-await during scrollToGame()", async () => {
+    const nav = new EventTarget();
+    Object.defineProperty(window, "navigation", {
+      value: nav,
+      configurable: true,
+      writable: true
+    });
+    window.history.replaceState(null, "", "/drops/campaigns");
+    document.body.innerHTML = createCampaignDom([
+      {
+        gameName: "Rust",
+        campaignName: "Rust Event",
+        dateText: "Dec 21 - Dec 28, 2026"
+      }
+    ]);
+
+    const { chromeMock, syncArea } = createMockChrome({
+      preferences: [
+        {
+          key: "rust",
+          displayName: "Rust",
+          status: "ignored",
+          updatedAt: 1000
+        }
+      ]
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    const content = await import("../src/content/content");
+    cleanupFns.push(content.cleanupContentScript);
+
+    await flushMicrotasks();
+
+    const row = document.querySelector<HTMLElement>("[data-testid='row-0']")!;
+    expect(row.classList.contains("tdt-hidden-row")).toBe(true);
+
+    // Pause reconcilePage() mid-await while scrollToGame() reveals a hidden row.
+    let resolveGate!: () => void;
+    const gatePromise = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+    const originalGet = syncArea.get.getMockImplementation()!;
+    let gated = true;
+    syncArea.get.mockImplementation(async (...args) => {
+      if (gated) {
+        await gatePromise;
+      }
+      return originalGet(...args);
+    });
+
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    const scrollPromise = content.scrollToGame("rust");
+    await flushMicrotasks();
+
+    // Navigate off /drops/campaigns before reconcilePage() inside scrollToGame() resolves.
+    window.history.pushState(null, "", "/directory");
+    nav.dispatchEvent(new Event("navigatesuccess"));
+    setTimeoutSpy.mockClear();
+
+    gated = false;
+    resolveGate();
+    const found = await scrollPromise;
+
+    expect(found).toBe(false);
+    expect(row.classList.contains("tdt-focus-pulse")).toBe(false);
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("content script visual rules & degraded-mode fallback (REQ-07/08/09)", () => {
+  let cleanupFns: Array<() => void> = [];
+  const fixedNowMs = Date.UTC(2026, 11, 26, 12, 0, 0); // Dec 26, 2026 12:00:00 UTC
+
+  beforeEach(() => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    vi.setSystemTime(fixedNowMs);
+    document.body.innerHTML = "";
+    delete (window as { navigation?: unknown }).navigation;
+    window.history.replaceState(null, "", "/drops/campaigns");
+
+    if (!HTMLElement.prototype.scrollIntoView) {
+      HTMLElement.prototype.scrollIntoView = vi.fn();
+    } else {
+      vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(
+        () => {}
+      );
+    }
+
+    if (typeof globalThis.CSS === "undefined") {
+      vi.stubGlobal("CSS", {
+        escape: (value: string) => value.replace(/["\\]/g, "\\$&")
+      });
+    } else if (typeof globalThis.CSS.escape !== "function") {
+      globalThis.CSS.escape = (value: string) => value.replace(/["\\]/g, "\\$&");
+    }
+  });
+
+  afterEach(() => {
+    for (const cleanup of cleanupFns) {
+      cleanup();
+    }
+    cleanupFns = [];
+    delete (window as { navigation?: unknown }).navigation;
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function makeCampaign(
+    overrides: Partial<CampaignSnapshot> & { detailsUnavailable?: boolean }
+  ): CampaignSnapshot {
+    return {
+      id: "camp-1",
+      name: "Campaign 1",
+      status: "ACTIVE",
+      gameId: "game-1",
+      gameKey: "valorant",
+      gameName: "VALORANT",
+      startAt: "2026-12-20T00:00:00.000Z",
+      endAt: "2026-12-30T12:00:00.000Z",
+      watchDrops: [
+        {
+          id: "drop-1",
+          name: "Drop 1",
+          requiredMinutesWatched: 60,
+          currentMinutesWatched: 0,
+          isClaimed: false,
+          isCollected: false
+        }
+      ],
+      ignoredSubDropCount: 0,
+      ...overrides
+    };
+  }
+
+  it("applies REQ-07 followed glow, REQ-08 collected dim, REQ-09 expiring glow, and stacked REQ-07+REQ-09 with authenticated GQL cache", async () => {
+    const preferences: GamePreference[] = [
+      {
+        key: "valorant",
+        displayName: "VALORANT",
+        status: "followed",
+        twitchGameId: "g-val",
+        updatedAt: 1000
+      },
+      {
+        key: "overwatch 2",
+        displayName: "Overwatch 2",
+        status: "followed",
+        twitchGameId: "g-ow2",
+        updatedAt: 1000
+      },
+      {
+        key: "apex legends",
+        displayName: "Apex Legends",
+        status: "followed",
+        twitchGameId: "g-apex",
+        updatedAt: 1000
+      }
+    ];
+
+    const cache: CampaignCache = {
+      fetchedAt: fixedNowMs,
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [
+        // REQ-07 only: followed + uncollected + >48h remaining
+        makeCampaign({
+          id: "c-val",
+          name: "VCT Drops",
+          gameId: "g-val",
+          gameKey: "valorant",
+          gameName: "VALORANT",
+          endAt: new Date(fixedNowMs + 72 * 60 * 60 * 1000).toISOString()
+        }),
+        // REQ-08: followed + expiring + all collected -> dim suppresses both glows
+        makeCampaign({
+          id: "c-ow2",
+          name: "OWCS Drops",
+          gameId: "g-ow2",
+          gameKey: "overwatch 2",
+          gameName: "Overwatch 2",
+          endAt: new Date(fixedNowMs + 6 * 60 * 60 * 1000).toISOString(),
+          watchDrops: [
+            {
+              id: "d-ow2",
+              name: "Skin",
+              requiredMinutesWatched: 60,
+              currentMinutesWatched: 60,
+              isClaimed: true,
+              isCollected: true
+            }
+          ]
+        }),
+        // REQ-09 only: neutral + uncollected + <=48h remaining
+        makeCampaign({
+          id: "c-rust",
+          name: "Rust Twitch Rivals",
+          gameId: "g-rust",
+          gameKey: "rust",
+          gameName: "Rust",
+          endAt: new Date(fixedNowMs + 10 * 60 * 60 * 1000).toISOString()
+        }),
+        // Stacked REQ-07 + REQ-09: followed + uncollected + <=48h remaining
+        makeCampaign({
+          id: "c-apex",
+          name: "ALGS Drops",
+          gameId: "g-apex",
+          gameKey: "apex legends",
+          gameName: "Apex Legends",
+          endAt: new Date(fixedNowMs + 12 * 60 * 60 * 1000).toISOString()
+        })
+      ]
+    };
+
+    document.body.innerHTML = createCampaignDom([
+      {
+        gameName: "VALORANT",
+        campaignName: "VCT Drops",
+        dateText: "Dec 21 - Dec 29, 12:00 PM UTC"
+      },
+      {
+        gameName: "Overwatch 2",
+        campaignName: "OWCS Drops",
+        dateText: "Dec 21 - Dec 26, 6:00 PM UTC"
+      },
+      {
+        gameName: "Rust",
+        campaignName: "Rust Twitch Rivals",
+        dateText: "Dec 21 - Dec 26, 10:00 PM UTC"
+      },
+      {
+        gameName: "Apex Legends",
+        campaignName: "ALGS Drops",
+        dateText: "Dec 21 - Dec 27, 12:00 AM UTC"
+      }
+    ]);
+
+    const { chromeMock } = createMockChrome({ preferences, cache });
+    vi.stubGlobal("chrome", chromeMock);
+
+    const content = await import("../src/content/content");
+    cleanupFns.push(content.cleanupContentScript);
+
+    await flushMicrotasks();
+
+    const rows = Array.from(document.querySelectorAll<HTMLElement>("[data-testid]"));
+    const title0 = rows[0].querySelector<HTMLElement>("h3")!;
+    const title1 = rows[1].querySelector<HTMLElement>("h3")!;
+    const title2 = rows[2].querySelector<HTMLElement>("h3")!;
+    const title3 = rows[3].querySelector<HTMLElement>("h3")!;
+
+    // Row 0: REQ-07 only
+    expect(title0.classList.contains("tdt-glow-followed")).toBe(true);
+    expect(rows[0].classList.contains("tdt-glow-expiring")).toBe(false);
+    expect(rows[0].classList.contains("tdt-dimmed")).toBe(false);
+
+    // Row 1: REQ-08 collected dim suppresses glows
+    expect(rows[1].classList.contains("tdt-dimmed")).toBe(true);
+    expect(title1.classList.contains("tdt-glow-followed")).toBe(false);
+    expect(rows[1].classList.contains("tdt-glow-expiring")).toBe(false);
+    expect(rows[1].querySelector(".tdt-pill-collected")?.textContent).toBe(
+      "Collected"
+    );
+
+    // Row 2: REQ-09 expiring glow + urgent pill
+    expect(title2.classList.contains("tdt-glow-followed")).toBe(false);
+    expect(rows[2].classList.contains("tdt-glow-expiring")).toBe(true);
+    expect(rows[2].querySelector(".tdt-pill-urgent")?.textContent).toBe(
+      "Ends in 10h"
+    );
+
+    // Row 3: Stacked REQ-07 + REQ-09
+    expect(title3.classList.contains("tdt-glow-followed")).toBe(true);
+    expect(rows[3].classList.contains("tdt-glow-expiring")).toBe(true);
+    expect(rows[3].querySelector(".tdt-pill-urgent")?.textContent).toBe(
+      "Ends in 12h"
+    );
+  });
+
+  it("enforces degraded-mode rules for missing/logged-out cache and detailsUnavailable while preserving REQ-01/02/03", async () => {
+    const preferences: GamePreference[] = [
+      {
+        key: "valorant",
+        displayName: "VALORANT",
+        status: "followed",
+        updatedAt: 1000
+      },
+      {
+        key: "rust",
+        displayName: "Rust",
+        status: "ignored",
+        updatedAt: 1000
+      }
+    ];
+
+    // Mix of:
+    // - Row 0 (VALORANT): followed, no GQL match (e.g. logged out / missing), fallbackEndAt within 10h
+    // - Row 1 (Apex Legends): neutral, matched snapshot with detailsUnavailable: true, endAt within 6h
+    // - Row 2 (Rust): ignored, no GQL match, fallbackEndAt within 10h
+    const cache: CampaignCache = {
+      fetchedAt: fixedNowMs,
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [
+        makeCampaign({
+          id: "c-apex",
+          name: "ALGS Drops",
+          gameId: "g-apex",
+          gameKey: "apex legends",
+          gameName: "Apex Legends",
+          endAt: new Date(fixedNowMs + 6 * 60 * 60 * 1000).toISOString(),
+          watchDrops: [],
+          detailsUnavailable: true
+        })
+      ]
+    };
+
+    document.body.innerHTML = createCampaignDom([
+      {
+        gameName: "VALORANT",
+        campaignName: "VCT Drops",
+        dateText: "Dec 21 - Dec 26, 10:00 PM UTC"
+      },
+      {
+        gameName: "Apex Legends",
+        campaignName: "ALGS Drops",
+        dateText: "Dec 21 - Dec 26, 6:00 PM UTC"
+      },
+      {
+        gameName: "Rust",
+        campaignName: "Rust Event",
+        dateText: "Dec 21 - Dec 26, 10:00 PM UTC"
+      }
+    ]);
+
+    const { chromeMock, sendRuntimeMessage } = createMockChrome({
+      preferences,
+      cache
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    const content = await import("../src/content/content");
+    cleanupFns.push(content.cleanupContentScript);
+
+    await flushMicrotasks();
+
+    const rows = Array.from(document.querySelectorAll<HTMLElement>("[data-testid]"));
+
+    // Verify pure helper output in degraded mode (missing match & detailsUnavailable)
+    const missingMatchState = content.evaluateRowDisplayState({
+      row: {
+        rowEl: rows[0],
+        titleEl: rows[0].querySelector("h3")!,
+        mountEl: rows[0],
+        gameName: "VALORANT",
+        gameKey: "valorant",
+        fallbackEndAt: new Date(fixedNowMs + 10 * 60 * 60 * 1000).toISOString()
+      },
+      matched: undefined,
+      pref: preferences[0],
+      prefs: { valorant: preferences[0], rust: preferences[1] },
+      nowMs: fixedNowMs
+    });
+    expect(missingMatchState).toMatchObject({
+      preference: "followed",
+      isDropStatusUnknown: true,
+      shouldDim: false,
+      isEndingSoon: false,
+      shouldGlowFollowed: false,
+      shouldGlowExpiring: false
+    });
+
+    const unavailableDetailsState = content.evaluateRowDisplayState({
+      row: {
+        rowEl: rows[1],
+        titleEl: rows[1].querySelector("h3")!,
+        mountEl: rows[1],
+        gameName: "Apex Legends",
+        gameKey: "apex legends"
+      },
+      matched: cache.campaigns[0],
+      pref: undefined,
+      prefs: { valorant: preferences[0], rust: preferences[1] },
+      nowMs: fixedNowMs
+    });
+    expect(unavailableDetailsState).toMatchObject({
+      preference: "neutral",
+      isDropStatusUnknown: true,
+      shouldDim: false,
+      isEndingSoon: false,
+      shouldGlowFollowed: false,
+      shouldGlowExpiring: false
+    });
+
+    // DOM checks for Row 0 (followed, missing GQL match)
+    const title0 = rows[0].querySelector<HTMLElement>("h3")!;
+    expect(title0.classList.contains("tdt-glow-followed")).toBe(false);
+    expect(rows[0].classList.contains("tdt-glow-expiring")).toBe(false);
+    expect(rows[0].classList.contains("tdt-dimmed")).toBe(false);
+    expect(rows[0].querySelector(".tdt-pill-urgent")).toBeNull();
+    expect(
+      rows[0].querySelector(".tdt-row-controls")?.classList.contains(
+        "tdt-controls-followed"
+      )
+    ).toBe(true);
+    expect(rows[0].querySelector(".tdt-btn-follow")?.textContent).toBe(
+      "Following"
+    );
+    expect(
+      Array.from(rows[0].querySelectorAll(".tdt-pill")).map((el) => el.textContent)
+    ).toEqual(["Ends in 10h", "Drop status unknown"]);
+
+    // DOM checks for Row 1 (detailsUnavailable: true)
+    const title1 = rows[1].querySelector<HTMLElement>("h3")!;
+    expect(title1.classList.contains("tdt-glow-followed")).toBe(false);
+    expect(rows[1].classList.contains("tdt-glow-expiring")).toBe(false);
+    expect(rows[1].classList.contains("tdt-dimmed")).toBe(false);
+    expect(rows[1].querySelector(".tdt-pill-urgent")).toBeNull();
+    expect(
+      Array.from(rows[1].querySelectorAll(".tdt-pill")).map((el) => el.textContent)
+    ).toEqual(["Ends in 6h", "Drop status unknown"]);
+
+    // DOM checks for Row 2 (ignored -> hidden via REQ-01)
+    expect(rows[2].classList.contains("tdt-hidden-row")).toBe(true);
+
+    // REQ-03 Temp Show Hidden still reveals Row 2 without false expiring/followed glow
+    await sendRuntimeMessage({ type: "SET_TEMP_SHOW_HIDDEN", enabled: true });
+    expect(rows[2].classList.contains("tdt-hidden-row")).toBe(false);
+    expect(rows[2].classList.contains("tdt-temp-revealed")).toBe(true);
+    expect(rows[2].classList.contains("tdt-glow-expiring")).toBe(false);
+    expect(rows[2].querySelector(".tdt-pill-urgent")).toBeNull();
+    expect(
+      Array.from(rows[2].querySelectorAll(".tdt-pill")).map((el) => el.textContent)
+    ).toEqual(["Hidden", "Ends in 10h", "Drop status unknown"]);
+  });
+
+  it("applies degraded-mode rules when campaign cache is null or logged_out", async () => {
+    const preferences: GamePreference[] = [
+      {
+        key: "valorant",
+        displayName: "VALORANT",
+        status: "followed",
+        updatedAt: 1000
+      }
+    ];
+
+    for (const cache of [
+      null,
+      {
+        fetchedAt: fixedNowMs,
+        source: "gql",
+        authState: "logged_out",
+        campaigns: []
+      } satisfies CampaignCache
+    ]) {
+      vi.resetModules();
+      window.history.replaceState(null, "", "/drops/campaigns");
+      document.body.innerHTML = createCampaignDom([
+        {
+          gameName: "VALORANT",
+          campaignName: "VCT Drops",
+          dateText: "Dec 21 - Dec 26, 10:00 PM UTC"
+        }
+      ]);
+
+      const { chromeMock } = createMockChrome({ preferences, cache });
+      vi.stubGlobal("chrome", chromeMock);
+
+      const content = await import("../src/content/content");
+      cleanupFns.push(content.cleanupContentScript);
+
+      await flushMicrotasks();
+
+      const row = document.querySelector<HTMLElement>("[data-testid='row-0']")!;
+      const title = row.querySelector<HTMLElement>("h3")!;
+      expect(row.classList.contains("tdt-glow-expiring")).toBe(false);
+      expect(title.classList.contains("tdt-glow-followed")).toBe(false);
+      expect(row.classList.contains("tdt-dimmed")).toBe(false);
+      expect(row.querySelector(".tdt-pill-urgent")).toBeNull();
+      expect(
+        Array.from(row.querySelectorAll(".tdt-pill")).map((el) => el.textContent)
+      ).toEqual(["Ends in 10h", "Drop status unknown"]);
+
+      content.cleanupContentScript();
+    }
   });
 });

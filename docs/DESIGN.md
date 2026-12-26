@@ -63,6 +63,12 @@
 - **Visual precedence & stacking:**
   - `allCollected === true` → `.tdt-dimmed` only (both glows forced `false`).
   - `hasUncollected === true`: `.tdt-glow-followed` (if followed) and `.tdt-glow-expiring` (if `isEndingSoon`) apply independently and **stack** when both are true.
+- **Degraded-mode fallback rules (no matching GQL `CampaignSnapshot`, `logged_out`, or `detailsUnavailable`):**
+  - `REQ-01`, `REQ-02`, `REQ-03` (row hiding with `.tdt-hidden-row`, Follow/Ignore controls with `.tdt-controls-followed`/`.tdt-controls-ignored`, Temp Show Hidden / Temp Only Followed): remain **fully active** using synced `GamePreference`.
+  - `REQ-08` (`shouldDim`): forced **`false`** (cannot verify all watch-time drops are collected without GQL inventory).
+  - `REQ-09` (`shouldGlowExpiring`): forced **`false`** (unknown-status rows must never falsely glow amber with `.tdt-glow-expiring` or `.tdt-pill-urgent`).
+  - `REQ-07` (`shouldGlowFollowed`): forced **`false`** (consistent with `REQ-09`: glows require confirmed uncollected watch-time drops; followed rows retain `.tdt-controls-followed` purple accent and the active `"Following"` button).
+  - **Informational fallback pills:** When drop collection status is unavailable (`isDropStatusUnknown: true`), render a plain `.tdt-pill` `"Drop status unknown"` badge and, if `endAt`/`fallbackEndAt` resolves within `0 < msRemaining <= 48h`, a non-urgent plain `.tdt-pill` `"Ends in Xh"` badge (never `.tdt-pill-urgent`).
 - **Storage boundaries:**
   - `chrome.storage.sync`: `ExtensionSettings` + sharded `GamePreference[]` records (each shard strictly `<= 6500` UTF-8 bytes to stay safely beneath Chrome's `8192`-byte `QUOTA_BYTES_PER_ITEM` limit).
   - **Serialized write queue & quota guards:** All `chrome.storage.sync` read-modify-write operations execute sequentially through an in-process mutex (`withSyncLock` using unlocked internal readers/writers to prevent deadlocks). `GamePreference` fields are sanitized (`key` and `displayName` capped at `200` chars, `slug` at `200` chars, `twitchGameId` at `64` chars), single-item shard sizes are guarded against `8,192` bytes, and total sync payload size (`tdt_settings` + `tdt_games_meta` + shards) is checked against Chrome's `102,400`-byte `QUOTA_BYTES` limit before calling `chrome.storage.sync.set` (throwing `SyncQuotaError` on overflow).

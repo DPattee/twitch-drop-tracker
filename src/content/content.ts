@@ -1,4 +1,4 @@
-import { ENDING_SOON_MS, evaluateCampaign } from "../shared/campaignEvaluator";
+import { evaluateCampaign } from "../shared/campaignEvaluator";
 import type { PageStatusResponse, RuntimeRequest } from "../shared/messages";
 import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
 import {
@@ -244,6 +244,9 @@ async function togglePreference(
 }
 
 function triggerPulse(rowEl: HTMLElement): void {
+  if (!isDropsCampaignsPage() || isCleanedUp) {
+    return;
+  }
   if (activePulseTimer !== null) {
     window.clearTimeout(activePulseTimer);
     activePulseTimer = null;
@@ -300,9 +303,16 @@ export async function scrollToGame(
   gameKey: string,
   campaignId?: string
 ): Promise<boolean> {
+  if (!isDropsCampaignsPage() || isCleanedUp) {
+    return false;
+  }
+
   let rowEl = findRowElementForScroll(gameKey, campaignId);
   if (!rowEl) {
     await reconcilePage();
+    if (!isDropsCampaignsPage() || isCleanedUp) {
+      return false;
+    }
     rowEl = findRowElementForScroll(gameKey, campaignId);
   }
   if (!rowEl) {
@@ -313,18 +323,107 @@ export async function scrollToGame(
     if (tempOnlyFollowed) {
       tempOnlyFollowed = false;
       await reconcilePage();
-      rowEl = findRowElementForScroll(gameKey, campaignId) ?? rowEl;
+      if (!isDropsCampaignsPage() || isCleanedUp) {
+        return false;
+      }
+      rowEl = findRowElementForScroll(gameKey, campaignId);
+      if (!rowEl) {
+        return false;
+      }
     }
     if (rowEl.classList.contains("tdt-hidden-row")) {
       tempShowHidden = true;
       await reconcilePage();
-      rowEl = findRowElementForScroll(gameKey, campaignId) ?? rowEl;
+      if (!isDropsCampaignsPage() || isCleanedUp) {
+        return false;
+      }
+      rowEl = findRowElementForScroll(gameKey, campaignId);
+      if (!rowEl) {
+        return false;
+      }
     }
+  }
+
+  if (!isDropsCampaignsPage() || isCleanedUp) {
+    return false;
   }
 
   rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
   triggerPulse(rowEl);
   return true;
+}
+
+export interface RowDisplayStateInput {
+  row: ParsedCampaignRow;
+  matched?: CampaignSnapshot;
+  pref?: GamePreference;
+  prefs: Record<string, GamePreference>;
+  nowMs: number;
+}
+
+export interface RowDisplayState {
+  preference: GamePreferenceStatus | "neutral";
+  totalWatchDrops: number;
+  collectedWatchDrops: number;
+  shouldDim: boolean;
+  isEndingSoon: boolean;
+  isDropStatusUnknown: boolean;
+  msRemaining: number;
+  shouldGlowFollowed: boolean;
+  shouldGlowExpiring: boolean;
+}
+
+function parseEndAtMs(endAt: string | undefined, nowMs: number): number | null {
+  if (!endAt) {
+    return null;
+  }
+  const parsedEnd = Date.parse(endAt);
+  return Number.isFinite(parsedEnd) ? parsedEnd - nowMs : null;
+}
+
+export function evaluateRowDisplayState(
+  input: RowDisplayStateInput
+): RowDisplayState {
+  const { row, matched, pref, prefs, nowMs } = input;
+  const detailsUnavailable = Boolean(
+    matched && (matched as { detailsUnavailable?: boolean }).detailsUnavailable
+  );
+
+  if (matched && !detailsUnavailable) {
+    const evaluated = evaluateCampaign(matched, prefs, nowMs);
+    return {
+      preference: evaluated.preference,
+      totalWatchDrops: evaluated.totalWatchDrops,
+      collectedWatchDrops: evaluated.collectedWatchDrops,
+      shouldDim: evaluated.shouldDim,
+      isEndingSoon: evaluated.isEndingSoon,
+      isDropStatusUnknown: false,
+      msRemaining: evaluated.msRemaining,
+      shouldGlowFollowed: evaluated.shouldGlowFollowed,
+      shouldGlowExpiring: evaluated.shouldGlowExpiring
+    };
+  }
+
+  const resolvedPref =
+    pref ??
+    matchGamePreference({ id: matched?.gameId, name: row.gameName }, prefs);
+  const preference = resolvedPref?.status ?? "neutral";
+  const msRemaining =
+    parseEndAtMs(matched?.endAt, nowMs) ??
+    parseEndAtMs(row.fallbackEndAt, nowMs) ??
+    0;
+
+  return {
+    preference,
+    totalWatchDrops: 0,
+    collectedWatchDrops: 0,
+    shouldDim: false,
+    isEndingSoon: false,
+    isDropStatusUnknown: true,
+    msRemaining,
+    shouldGlowFollowed: false,
+    shouldGlowExpiring: false
+  };
 }
 
 export async function reconcilePage(): Promise<void> {
@@ -401,36 +500,23 @@ export async function reconcilePage(): Promise<void> {
           row.rowEl.removeAttribute("data-tdt-campaign-id");
         }
 
-        let preference: GamePreferenceStatus | "neutral";
-        let totalWatchDrops = 0;
-        let collectedWatchDrops = 0;
-        let shouldDim = false;
-        let isEndingSoon = false;
-        let msRemaining = 0;
-        let shouldGlowFollowed = false;
-        let shouldGlowExpiring = false;
-
-        if (matched) {
-          const evaluated = evaluateCampaign(matched, prefs, nowMs);
-          preference = evaluated.preference;
-          totalWatchDrops = evaluated.totalWatchDrops;
-          collectedWatchDrops = evaluated.collectedWatchDrops;
-          shouldDim = evaluated.shouldDim;
-          isEndingSoon = evaluated.isEndingSoon;
-          msRemaining = evaluated.msRemaining;
-          shouldGlowFollowed = evaluated.shouldGlowFollowed;
-          shouldGlowExpiring = evaluated.shouldGlowExpiring;
-        } else {
-          preference = pref?.status ?? "neutral";
-          if (row.fallbackEndAt) {
-            const parsedEnd = Date.parse(row.fallbackEndAt);
-            if (Number.isFinite(parsedEnd)) {
-              msRemaining = parsedEnd - nowMs;
-              isEndingSoon = msRemaining > 0 && msRemaining <= ENDING_SOON_MS;
-              shouldGlowExpiring = isEndingSoon;
-            }
-          }
-        }
+        const {
+          preference,
+          totalWatchDrops,
+          collectedWatchDrops,
+          shouldDim,
+          isEndingSoon,
+          isDropStatusUnknown,
+          msRemaining,
+          shouldGlowFollowed,
+          shouldGlowExpiring
+        } = evaluateRowDisplayState({
+          row,
+          matched,
+          pref,
+          prefs,
+          nowMs
+        });
 
         const visibility = computeRowVisibility({
           preference,
@@ -488,6 +574,7 @@ export async function reconcilePage(): Promise<void> {
             isTempRevealed: visibility.isTempRevealed,
             shouldDim,
             isEndingSoon,
+            isDropStatusUnknown,
             msRemaining,
             totalWatchDrops,
             collectedWatchDrops,
