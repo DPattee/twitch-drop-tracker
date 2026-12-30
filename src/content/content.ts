@@ -1000,7 +1000,6 @@ export function cleanupContentScript(): void {
   window.removeEventListener("popstate", handleRouteChange);
   window.removeEventListener("hashchange", handleHashChange);
   window.removeEventListener("pagehide", cleanupContentScript);
-  window.removeEventListener("unload", cleanupContentScript);
 
   if (unsubscribeStorageChanged) {
     unsubscribeStorageChanged();
@@ -1030,7 +1029,6 @@ function initRouteTracking(): void {
   window.addEventListener("popstate", handleRouteChange);
   window.addEventListener("hashchange", handleHashChange);
   window.addEventListener("pagehide", cleanupContentScript);
-  window.addEventListener("unload", cleanupContentScript);
 }
 
 initRouteTracking();

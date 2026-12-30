@@ -609,8 +609,13 @@ describe("popup UI & accessibility", () => {
     });
     vi.stubGlobal("chrome", chromeMock);
 
+    const addWindowListenerSpy = vi.spyOn(window, "addEventListener");
     const { TIMESTAMP_REFRESH_INTERVAL_MS } = await import("../src/popup/popup");
     await vi.advanceTimersByTimeAsync(0);
+    expect(addWindowListenerSpy).not.toHaveBeenCalledWith(
+      "unload",
+      expect.anything()
+    );
 
     const lastUpdatedEl = document.getElementById("last-updated")!;
     const triggerEl = document.querySelector<HTMLButtonElement>(

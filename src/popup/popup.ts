@@ -651,10 +651,10 @@ function cleanupPopup(): void {
     window.clearInterval(timestampRefreshTimer);
     timestampRefreshTimer = null;
   }
+  window.removeEventListener("pagehide", cleanupPopup);
 }
 
 window.addEventListener("pagehide", cleanupPopup);
-window.addEventListener("unload", cleanupPopup);
 
 void renderDataState();
 void checkActiveTabStatus();

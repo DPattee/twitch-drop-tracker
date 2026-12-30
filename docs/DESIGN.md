@@ -440,7 +440,7 @@ Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
   - `[DELETE]` `src/content.css`
   - `[NEW]` `tests/domParser.test.ts` — `jsdom` fixtures verifying row discovery, game title extraction, fallback date parsing, and idempotent control mounting without duplicating buttons.
 - **Content Script Behaviors:**
-  - Lightweight SPA route detection (`window.navigation` `'navigatesuccess'`/`'navigate'` when available, plus `popstate`/`hashchange` and a minimal `1000ms` URL-check fallback only when `window.navigation` is absent, cleaned up on `pagehide`/`unload` and via `cleanupContentScript()`).
+  - Lightweight SPA route detection (`window.navigation` `'navigatesuccess'`/`'navigate'` when available, plus `popstate`/`hashchange` and a minimal `1000ms` URL-check fallback only when `window.navigation` is absent, cleaned up on `pagehide` and via `cleanupContentScript()`).
   - `/drops/campaigns`-only `MutationObserver`: attaches via `attachObserver()` to `document.body ?? document.documentElement` (`{ childList: true, subtree: true }`, ignoring mutations inside `.tdt-root` / `.tdt-row-controls`) ONLY while on `/drops/campaigns` (zero `MutationObserver`s on non-Drops Twitch pages). Leaving `/drops/campaigns` calls `detachObserver()` to `disconnect()`, clears `reconcileTimer` and `activePulseTimer`, resets transient page state, and removes `.tdt-focus-pulse`.
   - Resets `tempShowHidden = false` and `tempOnlyFollowed = false` on page load and whenever navigating off `/drops/campaigns`.
   - `reconcilePage()` (100ms debounced):
@@ -486,7 +486,7 @@ Update each row from `[ ]` to `[x]` only after its Exit Gate passes.
     - Secondary **Watch** button opens `https://www.twitch.tv/directory/category/<slug>?filter=drops` (fallback: Twitch search URL if `slug` absent).
     - Distinct empty states: no followed games yet vs. no currently active campaigns for followed games.
   - **Live Updates & Reduced Motion:**
-    - Refreshes `#last-updated` and card `Ends in Xh` relative timestamps in place every `30_000ms` (via `data-tdt-fetched-at` / `data-tdt-end-at` attributes without calling `replaceChildren()` on `#campaigns-list`, preserving keyboard focus) and clears the interval on `pagehide` / `unload`.
+    - Refreshes `#last-updated` and card `Ends in Xh` relative timestamps in place every `30_000ms` (via `data-tdt-fetched-at` / `data-tdt-end-at` attributes without calling `replaceChildren()` on `#campaigns-list`, preserving keyboard focus) and clears the interval on `pagehide`.
     - Respects `@media (prefers-reduced-motion: reduce)` in `popup.css` by disabling `.spinning` animation and UI transitions.
   - **Footer:** Compact Filtering/Notifications badges + **Open Drops Campaigns** primary button.
   - Subscribes to `chrome.storage.onChanged` for live updates while open.

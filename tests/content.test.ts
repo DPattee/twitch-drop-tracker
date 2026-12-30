@@ -780,6 +780,7 @@ describe("content script SPA route detection & MutationObserver lifecycle", () =
   it("cleanupContentScript() and pagehide remove listeners and clear fallback interval", async () => {
     window.history.replaceState(null, "", "/directory");
     const clearIntervalSpy = vi.spyOn(window, "clearInterval");
+    const addWindowListenerSpy = vi.spyOn(window, "addEventListener");
     const removeWindowListenerSpy = vi.spyOn(window, "removeEventListener");
 
     const { chromeMock, syncArea } = createMockChrome();
@@ -791,6 +792,10 @@ describe("content script SPA route detection & MutationObserver lifecycle", () =
     await flushMicrotasks();
     expect(chromeMock.runtime.onMessage.addListener).toHaveBeenCalledTimes(1);
     expect(chromeMock.storage.onChanged.addListener).toHaveBeenCalledTimes(1);
+    expect(addWindowListenerSpy).not.toHaveBeenCalledWith(
+      "unload",
+      expect.anything()
+    );
 
     // Fire pagehide, which invokes cleanupContentScript().
     window.dispatchEvent(new Event("pagehide"));
@@ -805,6 +810,10 @@ describe("content script SPA route detection & MutationObserver lifecycle", () =
     expect(removeWindowListenerSpy).toHaveBeenCalledWith(
       "pagehide",
       content.cleanupContentScript
+    );
+    expect(removeWindowListenerSpy).not.toHaveBeenCalledWith(
+      "unload",
+      expect.anything()
     );
 
     // Changing URL after cleanup must NOT attach observer or reconcile.
