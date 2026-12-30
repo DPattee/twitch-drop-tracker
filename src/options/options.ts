@@ -48,6 +48,9 @@ const enableNotificationsInput = document.getElementById(
 const scanIntervalSelect = document.getElementById(
   "scan-interval"
 ) as HTMLSelectElement | null;
+const settingsFeedback = document.getElementById(
+  "settings-feedback"
+) as HTMLParagraphElement | null;
 
 const gameSearchInput = document.getElementById("game-search") as HTMLInputElement | null;
 const addGameForm = document.getElementById("add-game-form") as HTMLFormElement | null;
@@ -114,6 +117,7 @@ let isRefreshingCampaigns = false;
 let transientCacheError: string | null = null;
 
 let saveIndicatorTimer: ReturnType<typeof setTimeout> | null = null;
+let settingsFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
 let addFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
 let backupFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -140,12 +144,17 @@ function setFeedback(
   el: HTMLParagraphElement | null,
   message: string,
   kind: FeedbackKind,
-  timerSlot: "add" | "backup"
+  timerSlot: "settings" | "add" | "backup"
 ): void {
   if (!el) {
     return;
   }
-  const existingTimer = timerSlot === "add" ? addFeedbackTimer : backupFeedbackTimer;
+  const existingTimer =
+    timerSlot === "settings"
+      ? settingsFeedbackTimer
+      : timerSlot === "add"
+        ? addFeedbackTimer
+        : backupFeedbackTimer;
   if (existingTimer) {
     clearTimeout(existingTimer);
   }
@@ -165,11 +174,15 @@ function setFeedback(
       el.textContent = "";
       el.classList.remove("is-success", "is-error");
     }, FEEDBACK_MS);
-    if (timerSlot === "add") {
+    if (timerSlot === "settings") {
+      settingsFeedbackTimer = nextTimer;
+    } else if (timerSlot === "add") {
       addFeedbackTimer = nextTimer;
     } else {
       backupFeedbackTimer = nextTimer;
     }
+  } else if (timerSlot === "settings") {
+    settingsFeedbackTimer = null;
   } else if (timerSlot === "add") {
     addFeedbackTimer = null;
   } else {
@@ -274,6 +287,7 @@ function renderCacheStatus(nowMs: number = Date.now()): void {
   }
 
   cacheStatusText.classList.remove("is-ok", "is-warning", "is-error");
+  cacheStatusText.removeAttribute("title");
 
   if (transientCacheError) {
     cacheStatusText.textContent = transientCacheError;
@@ -285,6 +299,27 @@ function renderCacheStatus(nowMs: number = Date.now()): void {
     cacheStatusText.textContent =
       "Active drop badges: Not scanned yet. Click Refresh to check Twitch Drops.";
     return;
+  }
+
+  const tooltipParts: string[] = [];
+  if (
+    typeof campaignCache.lastAttemptedAt === "number" &&
+    campaignCache.lastAttemptedAt > 0
+  ) {
+    tooltipParts.push(
+      `Last attempt: ${formatRelativeTime(campaignCache.lastAttemptedAt, nowMs)}`
+    );
+  }
+  if (
+    typeof campaignCache.lastErrorAt === "number" &&
+    campaignCache.lastErrorAt > 0
+  ) {
+    tooltipParts.push(
+      `Last error: ${formatRelativeTime(campaignCache.lastErrorAt, nowMs)}`
+    );
+  }
+  if (tooltipParts.length > 0) {
+    cacheStatusText.title = tooltipParts.join(" · ");
   }
 
   if (campaignCache.authState === "logged_out") {
@@ -301,6 +336,18 @@ function renderCacheStatus(nowMs: number = Date.now()): void {
         ? `Twitch scan error (${errMsg}) · Cached ${formatRelativeTime(campaignCache.fetchedAt, nowMs)}`
         : `Twitch scan error: ${errMsg}`;
     cacheStatusText.classList.add("is-error");
+    return;
+  }
+
+  if (campaignCache.authState === "authenticated" && campaignCache.partialFailure) {
+    const warningMsg =
+      campaignCache.warningMessage?.trim() ||
+      "Some campaign drop details could not be loaded.";
+    cacheStatusText.textContent =
+      campaignCache.fetchedAt > 0
+        ? `Twitch partial data (${warningMsg}) · Last scanned ${formatRelativeTime(campaignCache.fetchedAt, nowMs)}`
+        : `Twitch partial data: ${warningMsg}`;
+    cacheStatusText.classList.add("is-warning");
     return;
   }
 
@@ -549,14 +596,15 @@ async function handleAutoSaveSetting(
 ): Promise<void> {
   try {
     currentSettings = await saveSettings(partial);
+    setFeedback(settingsFeedback, "", "neutral", "settings");
     flashSaveIndicator();
   } catch (err) {
     applySettingsToForm(currentSettings);
     setFeedback(
-      backupFeedback,
+      settingsFeedback,
       `Failed to save settings: ${formatStorageErrorMessage(err)}`,
       "error",
-      "backup"
+      "settings"
     );
   }
 }

@@ -74,6 +74,14 @@
             </select>
           </div>
         </div>
+
+        <p
+          id="settings-feedback"
+          class="feedback"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></p>
       </section>
 
       <section class="panel" aria-labelledby="games-heading">
@@ -208,8 +216,8 @@
 
         <div id="clear-confirm-box" class="clear-confirm-box" hidden>
           <p class="clear-confirm-text">
-            This will permanently remove all followed and ignored games from synced storage.
-            Consider exporting a JSON backup first.
+            This will remove all followed and ignored games from synced storage.
+            You can restore them immediately with Undo, or export a JSON backup first.
           </p>
           <div class="clear-confirm-actions">
             <button type="button" id="clear-confirm-btn" class="btn btn-danger">

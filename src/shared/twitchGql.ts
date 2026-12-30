@@ -39,14 +39,6 @@ query ViewerDropsDashboard {
         id
         name
         slug
-        boxArtURL
-      }
-      owner {
-        id
-        name
-      }
-      self {
-        isAccountConnected
       }
       timeBasedDrops {
         id
@@ -87,14 +79,6 @@ query Inventory {
           id
           name
           slug
-          boxArtURL
-        }
-        owner {
-          id
-          name
-        }
-        self {
-          isAccountConnected
         }
         timeBasedDrops {
           id
@@ -140,14 +124,6 @@ query DropCampaignDetails($dropID: ID!, $channelLogin: String!) {
         id
         name
         slug
-        boxArtURL
-      }
-      owner {
-        id
-        name
-      }
-      self {
-        isAccountConnected
       }
       timeBasedDrops {
         id
@@ -229,13 +205,6 @@ interface RawCampaign {
     id?: unknown;
     name?: unknown;
     slug?: unknown;
-    boxArtURL?: unknown;
-    boxArtUrl?: unknown;
-  } | null;
-  owner?: {
-    id?: unknown;
-    login?: unknown;
-    name?: unknown;
   } | null;
   timeBasedDrops?: unknown;
   eventBasedDrops?: unknown;
@@ -257,8 +226,6 @@ interface MergedCampaignDraft {
   gameId: string;
   gameName: string;
   gameSlug?: string;
-  boxArtUrl?: string;
-  ownerLogin?: string;
   startAt: string;
   endAt: string;
   drops: Map<string, NormalizedDropDraft>;
@@ -488,7 +455,6 @@ function mergeCampaignIntoDrafts(
 
   const existing = drafts.get(id);
   const game = isRecord(raw.game) ? raw.game : null;
-  const owner = isRecord(raw.owner) ? raw.owner : null;
 
   const gameName = asNonEmptyString(game?.name) ?? existing?.gameName;
   if (!gameName) {
@@ -502,9 +468,6 @@ function mergeCampaignIntoDrafts(
     gameId: asNonEmptyString(game?.id) ?? "",
     gameName,
     gameSlug: asNonEmptyString(game?.slug),
-    boxArtUrl:
-      asNonEmptyString(game?.boxArtURL) ?? asNonEmptyString(game?.boxArtUrl),
-    ownerLogin: asNonEmptyString(owner?.login),
     startAt: asNonEmptyString(raw.startAt) ?? "",
     endAt: asNonEmptyString(raw.endAt) ?? "",
     drops: new Map<string, NormalizedDropDraft>(),
@@ -520,11 +483,6 @@ function mergeCampaignIntoDrafts(
     draft.gameId = asNonEmptyString(game?.id) ?? draft.gameId;
     draft.gameName = gameName;
     draft.gameSlug = asNonEmptyString(game?.slug) ?? draft.gameSlug;
-    draft.boxArtUrl =
-      asNonEmptyString(game?.boxArtURL) ??
-      asNonEmptyString(game?.boxArtUrl) ??
-      draft.boxArtUrl;
-    draft.ownerLogin = asNonEmptyString(owner?.login) ?? draft.ownerLogin;
     draft.startAt = asNonEmptyString(raw.startAt) ?? draft.startAt;
     draft.endAt = asNonEmptyString(raw.endAt) ?? draft.endAt;
   }
@@ -680,7 +638,6 @@ export function parseGqlResponses(
       gameKey,
       gameName: draft.gameName,
       ...(draft.gameSlug ? { gameSlug: draft.gameSlug } : {}),
-      ...(draft.boxArtUrl ? { boxArtUrl: draft.boxArtUrl } : {}),
       startAt: draft.startAt,
       endAt: draft.endAt,
       watchDrops,

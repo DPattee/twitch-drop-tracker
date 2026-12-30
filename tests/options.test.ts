@@ -1086,4 +1086,52 @@ describe("options UI polish", () => {
       document.querySelector('.game-row[data-game-key="rust"] .badge-active')
     ).not.toBeNull();
   });
+
+  it("shows warning status with tooltip on partialFailure and routes General Settings errors to #settings-feedback", async () => {
+    const now = Date.now();
+    const { chromeMock } = createPolishChromeMock({
+      cache: {
+        fetchedAt: now - 5 * 60_000,
+        lastAttemptedAt: now - 60_000,
+        lastErrorAt: now - 60_000,
+        source: "gql",
+        authState: "authenticated",
+        partialFailure: true,
+        warningMessage: "Some details unavailable.",
+        campaigns: []
+      }
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    await import("../src/options/options");
+    await vi.advanceTimersByTimeAsync(50);
+
+    const statusEl = document.getElementById("cache-status-text")!;
+    expect(statusEl.classList.contains("is-warning")).toBe(true);
+    expect(statusEl.textContent).toContain("Some details unavailable.");
+    expect(statusEl.title).toContain("Last attempt:");
+    expect(statusEl.title).toContain("Last error:");
+
+    const filteringCheckbox = document.getElementById(
+      "enable-filtering"
+    ) as HTMLInputElement;
+    const settingsFeedback = document.getElementById(
+      "settings-feedback"
+    ) as HTMLParagraphElement;
+    const backupFeedback = document.getElementById(
+      "backup-feedback"
+    ) as HTMLParagraphElement;
+
+    chromeMock.storage.sync.set.mockRejectedValueOnce(
+      new Error("MAX_WRITE_OPERATIONS_PER_MINUTE quota exceeded")
+    );
+    filteringCheckbox.checked = false;
+    filteringCheckbox.dispatchEvent(new Event("change"));
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(settingsFeedback.hidden).toBe(false);
+    expect(settingsFeedback.classList.contains("is-error")).toBe(true);
+    expect(settingsFeedback.textContent).toContain("Failed to save settings:");
+    expect(backupFeedback.hidden).toBe(true);
+  });
 });

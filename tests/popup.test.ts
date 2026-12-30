@@ -800,5 +800,68 @@ describe("popup UI & accessibility", () => {
 
     await vi.advanceTimersByTimeAsync(TIMESTAMP_REFRESH_INTERVAL_MS);
     expect(urgentPill.textContent).toBe("Ended");
+    const card = document.querySelector<HTMLElement>(".campaign-card")!;
+    expect(card.classList.contains("tdt-glow-expiring")).toBe(false);
+    expect(card.querySelector(".tdt-glow-followed")).toBeNull();
+    expect(
+      card.querySelector(".campaign-end-date")?.classList.contains("is-urgent")
+    ).toBe(false);
+  });
+
+  it("promotes uncollected card to .tdt-glow-expiring in place when crossing the 48h boundary and sets #last-updated tooltip", async () => {
+    const startNow = Date.now();
+    const { chromeMock } = createA11yChromeMock({
+      prefs: [
+        {
+          key: "valorant",
+          displayName: "VALORANT",
+          status: "followed",
+          twitchGameId: "g-1",
+          updatedAt: startNow
+        }
+      ],
+      cache: {
+        fetchedAt: startNow - 120_000,
+        lastAttemptedAt: startNow - 30_000,
+        lastErrorAt: startNow - 30_000,
+        source: "gql",
+        authState: "error",
+        errorMessage: "Temporary timeout",
+        campaigns: [
+          makeCampaign({
+            id: "crossing-48h",
+            endAt: new Date(startNow + 48 * 3600_000 + 20_000).toISOString(),
+            watchDrops: [makeDrop({ isCollected: false })]
+          })
+        ]
+      }
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    const { TIMESTAMP_REFRESH_INTERVAL_MS } = await import("../src/popup/popup");
+    await vi.advanceTimersByTimeAsync(0);
+
+    const lastUpdated = document.getElementById("last-updated")!;
+    expect(lastUpdated.title).toContain("Last attempt:");
+    expect(lastUpdated.title).toContain("Last error:");
+
+    const card = document.querySelector<HTMLElement>(".campaign-card")!;
+    const trigger = card.querySelector<HTMLButtonElement>(".campaign-card-trigger")!;
+    trigger.focus();
+
+    expect(card.classList.contains("tdt-glow-expiring")).toBe(false);
+    expect(card.querySelector(".tdt-pill-urgent")).toBeNull();
+
+    // Advance 30s -> now <= 48h remaining
+    await vi.advanceTimersByTimeAsync(TIMESTAMP_REFRESH_INTERVAL_MS);
+
+    expect(document.activeElement).toBe(trigger);
+    expect(card.classList.contains("tdt-glow-expiring")).toBe(true);
+    expect(
+      card.querySelector(".campaign-end-date")?.classList.contains("is-urgent")
+    ).toBe(true);
+    expect(card.querySelector(".tdt-pill-urgent")?.textContent).toMatch(
+      /^Ends in /
+    );
   });
 });

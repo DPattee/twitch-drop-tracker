@@ -25,5 +25,4 @@ export type RuntimeRequest =
   | { type: "SCROLL_TO_GAME"; gameKey: string; campaignId?: string }
   | { type: "REFRESH_CAMPAIGNS" }
   | { type: "CAMPAIGN_DATA_UPDATED"; fetchedAt: number }
-  | { type: "FOCUS_OR_OPEN_CAMPAIGNS"; gameKey?: string; campaignId?: string }
-  | { type: "OPEN_SETTINGS" };
+  | { type: "FOCUS_OR_OPEN_CAMPAIGNS"; gameKey?: string; campaignId?: string };

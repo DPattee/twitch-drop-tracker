@@ -38,7 +38,6 @@ export interface CampaignSnapshot {
   gameKey: string;
   gameName: string;
   gameSlug?: string;
-  boxArtUrl?: string;
   startAt: string; // ISO-8601
   endAt: string; // ISO-8601
   /** Watch-time drops only; subscription-only drops are excluded. */
@@ -73,7 +72,7 @@ export interface EvaluatedCampaign {
 
 export interface CampaignCache {
   fetchedAt: number;
-  source: "gql" | "dom";
+  source: "gql";
   authState: "authenticated" | "logged_out" | "error";
   errorMessage?: string;
   partialFailure?: boolean;

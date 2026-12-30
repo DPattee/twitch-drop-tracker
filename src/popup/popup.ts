@@ -267,6 +267,16 @@ export function createCampaignCard(
 
   const detailsUnavailable = Boolean(item.campaign.detailsUnavailable);
 
+  if (
+    item.isActive &&
+    !detailsUnavailable &&
+    !item.allCollected &&
+    Number.isFinite(Date.parse(item.campaign.endAt))
+  ) {
+    card.setAttribute("data-tdt-card-end-at", item.campaign.endAt);
+    card.setAttribute("data-tdt-uncollected", item.hasUncollected ? "1" : "0");
+  }
+
   if (!detailsUnavailable && item.shouldGlowExpiring) {
     card.classList.add("tdt-glow-expiring");
   }
@@ -478,6 +488,50 @@ export function refreshRelativeTimestamps(nowMs: number = Date.now()): void {
         pill.textContent = nextText;
       }
     }
+
+    const activeCards = campaignsList.querySelectorAll<HTMLElement>(
+      ".campaign-card[data-tdt-card-end-at]"
+    );
+    for (const card of activeCards) {
+      const endAt = card.getAttribute("data-tdt-card-end-at");
+      if (!endAt) {
+        continue;
+      }
+      const parsedEnd = Date.parse(endAt);
+      if (!Number.isFinite(parsedEnd)) {
+        continue;
+      }
+      const remainingMs = parsedEnd - nowMs;
+      const isUncollected = card.getAttribute("data-tdt-uncollected") === "1";
+      const endDateEl = card.querySelector<HTMLElement>(".campaign-end-date");
+      const titleEl = card.querySelector<HTMLElement>(".campaign-game");
+
+      if (remainingMs <= 0) {
+        card.classList.remove("tdt-glow-expiring");
+        titleEl?.classList.remove("tdt-glow-followed");
+        endDateEl?.classList.remove("is-urgent");
+      } else if (isUncollected && remainingMs <= ENDING_SOON_MS) {
+        card.classList.add("tdt-glow-expiring");
+        endDateEl?.classList.add("is-urgent");
+        if (!card.querySelector(".tdt-pill-urgent[data-tdt-end-at]")) {
+          const trigger = card.querySelector<HTMLElement>(".campaign-card-trigger");
+          let pillsRow = trigger?.querySelector<HTMLElement>(".campaign-pills");
+          if (!pillsRow && trigger) {
+            pillsRow = document.createElement("div");
+            pillsRow.className = "campaign-pills";
+            trigger.appendChild(pillsRow);
+          }
+          if (pillsRow) {
+            const urgentPill = createPill(
+              `Ends in ${formatTimeRemaining(remainingMs)}`,
+              "tdt-pill-urgent"
+            );
+            urgentPill.setAttribute("data-tdt-end-at", endAt);
+            pillsRow.prepend(urgentPill);
+          }
+        }
+      }
+    }
   }
 }
 
@@ -492,12 +546,29 @@ async function renderDataState(): Promise<void> {
   setBadge(notificationsBadge, settings.enableNotifications);
 
   if (lastUpdatedEl) {
+    const nowMs = Date.now();
     if (cache && cache.fetchedAt > 0) {
       lastUpdatedEl.setAttribute("data-tdt-fetched-at", String(cache.fetchedAt));
     } else {
       lastUpdatedEl.removeAttribute("data-tdt-fetched-at");
     }
-    refreshRelativeTimestamps();
+    const tooltipParts: string[] = [];
+    if (cache?.lastAttemptedAt && cache.lastAttemptedAt > 0) {
+      tooltipParts.push(
+        `Last attempt: ${formatRelativeTime(cache.lastAttemptedAt, nowMs)}`
+      );
+    }
+    if (cache?.lastErrorAt && cache.lastErrorAt > 0) {
+      tooltipParts.push(
+        `Last error: ${formatRelativeTime(cache.lastErrorAt, nowMs)}`
+      );
+    }
+    if (tooltipParts.length > 0) {
+      lastUpdatedEl.title = tooltipParts.join(" · ");
+    } else {
+      lastUpdatedEl.removeAttribute("title");
+    }
+    refreshRelativeTimestamps(nowMs);
   }
 
   renderBanner(cache);

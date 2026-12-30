@@ -153,9 +153,6 @@ describe("parseGqlResponses", () => {
     expect(camp1?.gameKey).toBe("valorant");
     expect(camp1?.gameId).toBe("g-1");
     expect(camp1?.gameSlug).toBe("valorant");
-    expect(camp1?.boxArtUrl).toBe(
-      "https://static-cdn.jtvnw.net/ttv-boxart/valorant.jpg"
-    );
     // sub-1 deduplicated across inventory + details, plus sub-2
     expect(camp1?.ignoredSubDropCount).toBe(2);
 

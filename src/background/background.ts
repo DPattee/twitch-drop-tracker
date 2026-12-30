@@ -759,12 +759,6 @@ chrome.runtime.onMessage.addListener(
       return true;
     }
 
-    if (message.type === "OPEN_SETTINGS") {
-      chrome.runtime.openOptionsPage();
-      sendResponse({ ok: true });
-      return false;
-    }
-
     return false;
   }
 );
