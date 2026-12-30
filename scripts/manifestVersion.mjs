@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 
 const DEV_SUFFIX = " (Dev)";
 const MAX_VERSION_SEGMENT = 65535;
+const GIT_EXEC_TIMEOUT_MS = 5000;
 
 /**
  * Reads short SHA, total commit count, and dirty status from git.
@@ -19,6 +20,7 @@ export function readGitInfo(cwd) {
     const rawSha = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
       cwd,
       encoding: "utf8",
+      timeout: GIT_EXEC_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "ignore"]
     }).trim();
     sha = rawSha || null;
@@ -30,6 +32,7 @@ export function readGitInfo(cwd) {
     const rawCount = execFileSync("git", ["rev-list", "--count", "HEAD"], {
       cwd,
       encoding: "utf8",
+      timeout: GIT_EXEC_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "ignore"]
     }).trim();
     const parsed = Number.parseInt(rawCount, 10);
@@ -44,6 +47,7 @@ export function readGitInfo(cwd) {
     const rawStatus = execFileSync("git", ["status", "--porcelain"], {
       cwd,
       encoding: "utf8",
+      timeout: GIT_EXEC_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "ignore"]
     }).trim();
     dirty = rawStatus.length > 0;
@@ -59,6 +63,9 @@ export function readGitInfo(cwd) {
  * @param {Date} [date]
  */
 export function formatBuildTime(date = new Date()) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+    throw new Error("Build time must be a valid Date.");
+  }
   const hours = String(date.getHours()).padStart(2, "0");
   const minutes = String(date.getMinutes()).padStart(2, "0");
   const seconds = String(date.getSeconds()).padStart(2, "0");
@@ -130,7 +137,8 @@ export function buildVersionName(baseVersion, { isRelease, sha, dirty, now = new
   }
 
   const normalized = validateBaseVersion(baseVersion);
-  const refLabel = sha ? `${sha}${dirty ? "*" : ""}` : "local";
+  const cleanSha = typeof sha === "string" ? sha.trim() : "";
+  const refLabel = cleanSha ? `${cleanSha}${dirty ? "*" : ""}` : "local";
   return `${normalized} (${refLabel} • ${formatBuildTime(now)})`;
 }
 
@@ -158,13 +166,18 @@ export function applyDevDisplayName(name) {
  * }} options
  */
 export function buildManifest(sourceManifest, { baseVersion, isRelease, sha, commitCount, dirty, now = new Date() }) {
+  if (!sourceManifest || typeof sourceManifest !== "object" || Array.isArray(sourceManifest)) {
+    throw new Error("Source manifest must be a JSON object.");
+  }
+
+  const clonedSource = structuredClone(sourceManifest);
   const version = buildVersion(baseVersion, { isRelease, commitCount });
   const versionName = buildVersionName(baseVersion, { isRelease, sha, dirty, now });
 
   /** @type {Record<string, any>} */
   const result = {};
 
-  for (const [key, value] of Object.entries(sourceManifest)) {
+  for (const [key, value] of Object.entries(clonedSource)) {
     if (key === "version_name") {
       continue;
     }

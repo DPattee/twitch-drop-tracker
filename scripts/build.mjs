@@ -1,5 +1,15 @@
 import esbuild from "esbuild";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  watch,
+  writeFileSync
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildManifest, readGitInfo } from "./manifestVersion.mjs";
@@ -14,36 +24,57 @@ const isRelease = process.argv.includes("--release");
 const bundles = [
   {
     entryPoint: "src/background/background.ts",
-    outfile: "dist/background.js",
+    outfile: "background.js",
     format: "esm"
   },
   {
     entryPoint: "src/content/content.ts",
-    outfile: "dist/content.js",
+    outfile: "content.js",
     format: "iife"
   },
   {
     entryPoint: "src/popup/popup.ts",
-    outfile: "dist/popup/popup.js",
+    outfile: "popup/popup.js",
     format: "esm"
   },
   {
     entryPoint: "src/options/options.ts",
-    outfile: "dist/options/options.js",
+    outfile: "options/options.js",
     format: "esm"
   }
 ];
 
-function copyFile(srcRel, destRel) {
+const staticFiles = [
+  { src: "src/content/content.css", dest: "content.css" },
+  { src: "src/popup/popup.html", dest: "popup/popup.html" },
+  { src: "src/popup/popup.css", dest: "popup/popup.css" },
+  { src: "src/options/options.html", dest: "options/options.html" },
+  { src: "src/options/options.css", dest: "options/options.css" }
+];
+
+function copyFile(srcRel, targetDir, destRel) {
   const src = path.join(rootDir, srcRel);
-  const dest = path.join(distDir, destRel);
+  if (!existsSync(src)) {
+    throw new Error(`Missing required source asset: ${srcRel}`);
+  }
+  const dest = path.join(targetDir, destRel);
   mkdirSync(path.dirname(dest), { recursive: true });
   cpSync(src, dest);
 }
 
-function writeManifest() {
-  const pkg = JSON.parse(readFileSync(path.join(rootDir, "package.json"), "utf8"));
-  const sourceManifest = JSON.parse(readFileSync(path.join(rootDir, "manifest.json"), "utf8"));
+function readJsonFile(relPath) {
+  const absPath = path.join(rootDir, relPath);
+  try {
+    return JSON.parse(readFileSync(absPath, "utf8"));
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to parse ${relPath}: ${detail}`);
+  }
+}
+
+function writeManifest(targetDir = distDir) {
+  const pkg = readJsonFile("package.json");
+  const sourceManifest = readJsonFile("manifest.json");
   const gitInfo = isRelease
     ? { sha: null, commitCount: null, dirty: false }
     : readGitInfo(rootDir);
@@ -56,9 +87,11 @@ function writeManifest() {
     dirty: gitInfo.dirty
   });
 
-  const dest = path.join(distDir, "manifest.json");
+  const dest = path.join(targetDir, "manifest.json");
+  const tmpDest = path.join(targetDir, `.manifest.json.tmp-${process.pid}`);
   mkdirSync(path.dirname(dest), { recursive: true });
-  writeFileSync(dest, `${JSON.stringify(stamped, null, 2)}\n`, "utf8");
+  writeFileSync(tmpDest, `${JSON.stringify(stamped, null, 2)}\n`, "utf8");
+  renameSync(tmpDest, dest);
 
   const label = stamped.version_name
     ? `${stamped.name} | v${stamped.version} | ${stamped.version_name}`
@@ -67,19 +100,38 @@ function writeManifest() {
   return stamped;
 }
 
-function copyStaticAssets() {
-  cpSync(path.join(rootDir, "icons"), path.join(distDir, "icons"), {
+function copyStaticAssets(targetDir = distDir) {
+  const iconsSrc = path.join(rootDir, "icons");
+  if (!existsSync(iconsSrc)) {
+    throw new Error("Missing required icons/ directory.");
+  }
+  cpSync(iconsSrc, path.join(targetDir, "icons"), {
     recursive: true
   });
 
-  copyFile("src/content/content.css", "content.css");
+  for (const file of staticFiles) {
+    copyFile(file.src, targetDir, file.dest);
+  }
 
-  copyFile("src/popup/popup.html", "popup/popup.html");
-  copyFile("src/popup/popup.css", "popup/popup.css");
-  copyFile("src/options/options.html", "options/options.html");
-  copyFile("src/options/options.css", "options/options.css");
+  writeManifest(targetDir);
+}
 
-  writeManifest();
+function verifyBuildOutputs(targetDir) {
+  const expectedFiles = [
+    "manifest.json",
+    ...bundles.map((b) => b.outfile),
+    ...staticFiles.map((f) => f.dest)
+  ];
+
+  for (const relPath of expectedFiles) {
+    const absPath = path.join(targetDir, relPath);
+    if (!existsSync(absPath)) {
+      throw new Error(`Build verification failed: missing output file ${relPath}`);
+    }
+    if (statSync(absPath).size === 0) {
+      throw new Error(`Build verification failed: empty output file ${relPath}`);
+    }
+  }
 }
 
 /**
@@ -104,10 +156,10 @@ function createManifestStampPlugin(onRebuild) {
   };
 }
 
-function createBuildOptions(bundle, plugins = []) {
+function createBuildOptions(bundle, targetDir, plugins = []) {
   return {
     entryPoints: [path.join(rootDir, bundle.entryPoint)],
-    outfile: path.join(rootDir, bundle.outfile),
+    outfile: path.join(targetDir, bundle.outfile),
     bundle: true,
     platform: "browser",
     target: "es2022",
@@ -119,15 +171,16 @@ function createBuildOptions(bundle, plugins = []) {
 }
 
 function watchStaticAssets() {
-  const watchTargets = [
-    "package.json",
-    "manifest.json",
-    "icons",
-    "src/popup",
-    "src/options",
-    "src/content"
+  const dirTargets = [
+    { relPath: "icons", ignoreTs: false },
+    { relPath: "src/popup", ignoreTs: true },
+    { relPath: "src/options", ignoreTs: true },
+    { relPath: "src/content", ignoreTs: true }
   ];
+  const rootMetaFiles = new Set(["package.json", "manifest.json"]);
 
+  /** @type {import("node:fs").FSWatcher[]} */
+  const watchers = [];
   let timer = null;
   const scheduleCopy = () => {
     if (timer) {
@@ -135,7 +188,7 @@ function watchStaticAssets() {
     }
     timer = setTimeout(() => {
       try {
-        copyStaticAssets();
+        copyStaticAssets(distDir);
         console.log("[build] Static assets synced to dist/");
       } catch (err) {
         console.error("[build] Failed to copy static assets:", err);
@@ -143,23 +196,62 @@ function watchStaticAssets() {
     }, 50);
   };
 
-  for (const relPath of watchTargets) {
-    const absPath = path.join(rootDir, relPath);
+  try {
+    const rootWatcher = watch(rootDir, { recursive: false }, (_eventType, filename) => {
+      if (!filename || rootMetaFiles.has(String(filename))) {
+        scheduleCopy();
+      }
+    });
+    rootWatcher.on("error", (err) => {
+      console.error("[build] Root watcher error:", err);
+    });
+    watchers.push(rootWatcher);
+  } catch (err) {
+    console.error("[build] Failed to watch root directory:", err);
+  }
+
+  for (const target of dirTargets) {
+    const absPath = path.join(rootDir, target.relPath);
     if (!existsSync(absPath)) {
       continue;
     }
-    watch(absPath, { recursive: false }, () => {
-      scheduleCopy();
-    });
+    try {
+      const watcher = watch(absPath, { recursive: false }, (_eventType, filename) => {
+        if (target.ignoreTs && filename && /\.(?:ts|tsx|mts|cts)$/i.test(String(filename))) {
+          return;
+        }
+        scheduleCopy();
+      });
+      watcher.on("error", (err) => {
+        console.error(`[build] Watcher error on ${target.relPath}:`, err);
+      });
+      watchers.push(watcher);
+    } catch (err) {
+      console.error(`[build] Failed to watch ${target.relPath}:`, err);
+    }
   }
+
+  return () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    for (const watcher of watchers) {
+      try {
+        watcher.close();
+      } catch {
+        // ignore close errors during shutdown
+      }
+    }
+  };
 }
 
 async function main() {
-  rmSync(distDir, { recursive: true, force: true });
-  mkdirSync(distDir, { recursive: true });
-  copyStaticAssets();
-
   if (isWatch) {
+    rmSync(distDir, { recursive: true, force: true });
+    mkdirSync(distDir, { recursive: true });
+    copyStaticAssets(distDir);
+
     let stampTimer = null;
     const scheduleManifestStamp = () => {
       if (stampTimer) {
@@ -167,7 +259,7 @@ async function main() {
       }
       stampTimer = setTimeout(() => {
         try {
-          writeManifest();
+          writeManifest(distDir);
         } catch (err) {
           console.error("[build] Failed to stamp manifest:", err);
         }
@@ -177,17 +269,53 @@ async function main() {
     const contexts = await Promise.all(
       bundles.map((bundle) =>
         esbuild.context(
-          createBuildOptions(bundle, [createManifestStampPlugin(scheduleManifestStamp)])
+          createBuildOptions(bundle, distDir, [
+            createManifestStampPlugin(scheduleManifestStamp)
+          ])
         )
       )
     );
     await Promise.all(contexts.map((ctx) => ctx.watch()));
-    watchStaticAssets();
+    const stopAssetWatch = watchStaticAssets();
+
+    let shuttingDown = false;
+    const shutdown = async () => {
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
+      if (stampTimer) {
+        clearTimeout(stampTimer);
+        stampTimer = null;
+      }
+      stopAssetWatch();
+      await Promise.allSettled(contexts.map((ctx) => ctx.dispose()));
+      process.exit(0);
+    };
+
+    process.once("SIGINT", () => {
+      void shutdown();
+    });
+    process.once("SIGTERM", () => {
+      void shutdown();
+    });
+
     console.log("[build] Watching TypeScript bundles and static assets…");
     return;
   }
 
-  await Promise.all(bundles.map((bundle) => esbuild.build(createBuildOptions(bundle))));
+  const stagingDir = path.join(rootDir, `.dist-staging-${process.pid}-${Date.now()}`);
+  try {
+    mkdirSync(stagingDir, { recursive: true });
+    copyStaticAssets(stagingDir);
+    await Promise.all(bundles.map((bundle) => esbuild.build(createBuildOptions(bundle, stagingDir))));
+    verifyBuildOutputs(stagingDir);
+    rmSync(distDir, { recursive: true, force: true });
+    renameSync(stagingDir, distDir);
+  } finally {
+    rmSync(stagingDir, { recursive: true, force: true });
+  }
+
   console.log(
     isRelease
       ? "[build] Built release extension to dist/"

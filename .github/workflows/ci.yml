@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, refactor-1]
   pull_request:
 
 jobs:
@@ -26,6 +26,9 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+      - name: Build dev bundle
+        run: npm run build
 
       - name: Build release bundle
         run: npm run build:release

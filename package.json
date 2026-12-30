@@ -9,7 +9,8 @@
     "package:release": "npm run build:release && node scripts/packageZip.mjs",
     "watch": "node scripts/build.mjs --watch",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "benchmark": "node scripts/benchmark.mjs"
   },
   "devDependencies": {
     "@types/chrome": "^0.3.10",
