@@ -1,4 +1,9 @@
-import { matchGamePreference } from "./normalize";
+import {
+  buildPreferenceIndex,
+  matchGamePreference,
+  matchGamePreferenceFromIndex,
+  type PreferenceIndex
+} from "./normalize";
 import type {
   BadgeSummary,
   CampaignSnapshot,
@@ -36,12 +41,18 @@ export function isCampaignActive(
 export function evaluateCampaign(
   campaign: CampaignSnapshot,
   prefs: Record<string, GamePreference>,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  index?: PreferenceIndex
 ): EvaluatedCampaign {
-  const matched = matchGamePreference(
-    { id: campaign.gameId, name: campaign.gameName },
-    prefs
-  );
+  const matched = index
+    ? matchGamePreferenceFromIndex(
+        { id: campaign.gameId, name: campaign.gameName },
+        index
+      )
+    : matchGamePreference(
+        { id: campaign.gameId, name: campaign.gameName },
+        prefs
+      );
   const preference = matched?.status ?? "neutral";
 
   const totalWatchDrops = campaign.watchDrops.length;
@@ -49,9 +60,9 @@ export function evaluateCampaign(
   let claimedWatchDrops = 0;
   let unclaimedEarnedWatchDrops = 0;
 
-  for (const drop of campaign.watchDrops) {
-    const collected = isWatchDropCollected(drop);
-    if (collected) {
+  for (let i = 0; i < totalWatchDrops; i += 1) {
+    const drop = campaign.watchDrops[i];
+    if (isWatchDropCollected(drop)) {
       collectedWatchDrops += 1;
       if (drop.isClaimed) {
         claimedWatchDrops += 1;
@@ -76,7 +87,8 @@ export function evaluateCampaign(
   const parsedEnd = Date.parse(campaign.endAt);
   const hasValidEndAt = Number.isFinite(parsedEnd);
   const msRemaining = hasValidEndAt ? parsedEnd - nowMs : 0;
-  const isActive = isCampaignActive(campaign, nowMs);
+  const isActive =
+    campaign.status === "ACTIVE" && (!hasValidEndAt || parsedEnd > nowMs);
   const isEndingSoon =
     isActive && hasUncollected && msRemaining > 0 && msRemaining <= ENDING_SOON_MS;
 
@@ -113,7 +125,12 @@ export function evaluateAllCampaigns(
   prefs: Record<string, GamePreference>,
   nowMs: number = Date.now()
 ): EvaluatedCampaign[] {
-  return campaigns.map((campaign) => evaluateCampaign(campaign, prefs, nowMs));
+  const index = buildPreferenceIndex(prefs);
+  const results = new Array<EvaluatedCampaign>(campaigns.length);
+  for (let i = 0; i < campaigns.length; i += 1) {
+    results[i] = evaluateCampaign(campaigns[i], prefs, nowMs, index);
+  }
+  return results;
 }
 
 function getSortRank(evaluated: EvaluatedCampaign): number {

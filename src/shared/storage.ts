@@ -131,14 +131,44 @@ function utf8ByteLength(value: string): number {
   return utf8Encoder.encode(value).byteLength;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function getOwnProp<T>(obj: Record<string, T>, key: string): T | undefined {
+  return hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function setOwnProp<T>(obj: Record<string, T>, key: string, value: T): void {
+  if (key === "__proto__") {
+    Object.defineProperty(obj, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true
+    });
+  } else {
+    obj[key] = value;
+  }
+}
+
 export function sanitizeGamePreference(entry: GamePreference): GamePreference {
-  const key = entry.key.trim().slice(0, MAX_KEY_LENGTH);
-  const displayName = entry.displayName.trim().slice(0, MAX_DISPLAY_NAME_LENGTH);
+  const key =
+    typeof entry.key === "string" ? entry.key.trim().slice(0, MAX_KEY_LENGTH) : "";
+  const displayName =
+    typeof entry.displayName === "string"
+      ? entry.displayName.trim().slice(0, MAX_DISPLAY_NAME_LENGTH)
+      : "";
+  const status = entry.status === "ignored" ? "ignored" : "followed";
 
   const sanitized: GamePreference = {
     key,
     displayName: displayName || key,
-    status: entry.status,
+    status,
     updatedAt:
       typeof entry.updatedAt === "number" && Number.isFinite(entry.updatedAt)
         ? entry.updatedAt
@@ -166,7 +196,8 @@ export function sanitizeGamePreference(entry: GamePreference): GamePreference {
 
 /**
  * Packs game preference entries into deterministic UTF-8 size-bounded shards
- * safely below Chrome's 8192-byte `QUOTA_BYTES_PER_ITEM` limit.
+ * safely below Chrome's 8192-byte `QUOTA_BYTES_PER_ITEM` limit in O(N log N) time
+ * (O(N) serialization work, computing each entry's UTF-8 byte length once).
  */
 export function packShards(
   entries: GamePreference[],
@@ -198,43 +229,48 @@ export function packShards(
 
   const shards: GamePreference[][] = [];
   let current: GamePreference[] = [];
+  let currentValueBytes = 0;
+  let currentKeyBytes = utf8ByteLength(shardKey(0));
 
   for (const entry of sorted) {
-    const nextShardIndex = shards.length;
-    const keyBytes = utf8ByteLength(shardKey(nextShardIndex));
-
-    const singleSerialized = JSON.stringify([entry]);
-    const singleValueBytes = utf8ByteLength(singleSerialized);
+    const entryBytes = utf8ByteLength(JSON.stringify(entry));
+    // JSON.stringify([e1, ..., ek]) has exact byte length: 2 ("[]") + sum(entryBytes) + (k - 1) (",")
+    const singleValueBytes = 2 + entryBytes;
     if (
       singleValueBytes > maxBytes ||
-      keyBytes + singleValueBytes >= MAX_SYNC_ITEM_BYTES
+      currentKeyBytes + singleValueBytes >= MAX_SYNC_ITEM_BYTES
     ) {
       throw new SyncQuotaError(
         `Game preference "${entry.displayName}" exceeds the Chrome sync per-item size limit.`
       );
     }
 
-    const candidate = [...current, entry];
-    const candidateValueBytes = utf8ByteLength(JSON.stringify(candidate));
-    if (
-      candidateValueBytes <= maxBytes &&
-      keyBytes + candidateValueBytes < MAX_SYNC_ITEM_BYTES
-    ) {
-      current = candidate;
+    if (current.length === 0) {
+      current = [entry];
+      currentValueBytes = singleValueBytes;
       continue;
     }
 
-    if (current.length > 0) {
-      shards.push(current);
+    const nextValueBytes = currentValueBytes + 1 + entryBytes;
+    if (
+      nextValueBytes <= maxBytes &&
+      currentKeyBytes + nextValueBytes < MAX_SYNC_ITEM_BYTES
+    ) {
+      current.push(entry);
+      currentValueBytes = nextValueBytes;
+      continue;
     }
 
-    const afterPushKeyBytes = utf8ByteLength(shardKey(shards.length));
-    if (afterPushKeyBytes + singleValueBytes >= MAX_SYNC_ITEM_BYTES) {
+    shards.push(current);
+    const nextKeyBytes = utf8ByteLength(shardKey(shards.length));
+    if (nextKeyBytes + singleValueBytes >= MAX_SYNC_ITEM_BYTES) {
       throw new SyncQuotaError(
         `Game preference "${entry.displayName}" exceeds the Chrome sync per-item size limit.`
       );
     }
     current = [entry];
+    currentValueBytes = singleValueBytes;
+    currentKeyBytes = nextKeyBytes;
   }
 
   if (current.length > 0) {
@@ -245,21 +281,43 @@ export function packShards(
 }
 
 /**
- * Flattens shard arrays back into a key-indexed preference map.
+ * Flattens shard arrays back into a key-indexed preference map,
+ * tolerating malformed shard arrays or corrupted entries.
  */
 export function unpackShards(
   shards: GamePreference[][]
 ): Record<string, GamePreference> {
   const result: Record<string, GamePreference> = {};
+  if (!Array.isArray(shards)) {
+    return result;
+  }
   for (const shard of shards) {
     if (!Array.isArray(shard)) {
       continue;
     }
     for (const entry of shard) {
-      if (!entry || typeof entry.key !== "string" || entry.key.length === 0) {
+      if (
+        !isPlainRecord(entry) ||
+        typeof entry.key !== "string" ||
+        entry.key.length === 0
+      ) {
         continue;
       }
-      result[entry.key] = entry;
+      if (entry.status !== "followed" && entry.status !== "ignored") {
+        continue;
+      }
+      if (
+        typeof entry.displayName === "string" &&
+        typeof entry.updatedAt === "number" &&
+        Number.isFinite(entry.updatedAt)
+      ) {
+        setOwnProp(result, entry.key, entry as unknown as GamePreference);
+      } else {
+        const sanitized = sanitizeGamePreference(entry as unknown as GamePreference);
+        if (sanitized.key) {
+          setOwnProp(result, sanitized.key, sanitized);
+        }
+      }
     }
   }
   return result;
@@ -478,65 +536,125 @@ export async function resetSettings(): Promise<ExtensionSettings> {
   });
 }
 
-async function readGamesMetaUnlocked(): Promise<GamesMeta | undefined> {
-  const stored = await chrome.storage.sync.get(GAMES_META_KEY);
-  const meta = stored[GAMES_META_KEY] as GamesMeta | undefined;
+function parseGamesMeta(raw: unknown): GamesMeta | undefined {
   if (
-    !meta ||
-    typeof meta !== "object" ||
-    typeof meta.shardCount !== "number" ||
-    meta.shardCount < 0
+    !isPlainRecord(raw) ||
+    typeof raw.shardCount !== "number" ||
+    !Number.isInteger(raw.shardCount) ||
+    raw.shardCount < 0
   ) {
     return undefined;
   }
-  return meta;
+  return {
+    version: 2,
+    shardCount: raw.shardCount,
+    updatedAt:
+      typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt)
+        ? raw.updatedAt
+        : 0
+  };
 }
 
-async function readGamePreferencesUnlocked(): Promise<
-  Record<string, GamePreference>
-> {
-  const meta = await readGamesMetaUnlocked();
-  if (!meta || meta.shardCount === 0) {
-    return {};
+interface SyncBundle {
+  settings: ExtensionSettings;
+  needsSettingsWrite: boolean;
+  legacyKeysToRemove: string[];
+  meta: GamesMeta | undefined;
+  prefs: Record<string, GamePreference>;
+  existingShards: Record<string, unknown>;
+}
+
+const MAX_CONTIGUOUS_SHARD_SCAN = 512;
+
+async function readSyncBundleUnlocked(): Promise<SyncBundle> {
+  const stored = await chrome.storage.sync.get(null);
+
+  let settings: ExtensionSettings;
+  let needsSettingsWrite = false;
+  const legacyKeysToRemove: string[] = [];
+
+  if (isPlainRecord(stored[SETTINGS_KEY])) {
+    settings = normalizeSettings(stored[SETTINGS_KEY]);
+  } else {
+    const hasLegacy = LEGACY_SETTINGS_KEYS.some((key) => key in stored);
+    settings = { ...DEFAULT_SETTINGS };
+    if (hasLegacy) {
+      needsSettingsWrite = true;
+      if (typeof stored.enableFiltering === "boolean") {
+        settings.enableFiltering = stored.enableFiltering;
+      }
+      if ("enableFiltering" in stored) {
+        legacyKeysToRemove.push("enableFiltering");
+      }
+      if (typeof stored.enableNotifications === "boolean") {
+        settings.enableNotifications = stored.enableNotifications;
+      }
+      if ("enableNotifications" in stored) {
+        legacyKeysToRemove.push("enableNotifications");
+      }
+    }
   }
 
-  const keys: string[] = [];
-  for (let i = 0; i < meta.shardCount; i += 1) {
-    keys.push(shardKey(i));
+  const meta = parseGamesMeta(stored[GAMES_META_KEY]);
+  const existingShards: Record<string, unknown> = {};
+  const shards: GamePreference[][] = [];
+
+  if (meta && meta.shardCount > 0) {
+    if (meta.shardCount <= MAX_CONTIGUOUS_SHARD_SCAN) {
+      for (let i = 0; i < meta.shardCount; i += 1) {
+        const key = shardKey(i);
+        const value = stored[key];
+        if (value !== undefined) {
+          existingShards[key] = value;
+        }
+        shards.push(Array.isArray(value) ? (value as GamePreference[]) : []);
+      }
+    } else {
+      for (const [k, value] of Object.entries(stored)) {
+        if (!k.startsWith(GAMES_SHARD_PREFIX)) {
+          continue;
+        }
+        const suffix = k.slice(GAMES_SHARD_PREFIX.length);
+        if (!/^\d+$/.test(suffix)) {
+          continue;
+        }
+        const idx = Number(suffix);
+        if (idx >= 0 && idx < meta.shardCount) {
+          existingShards[k] = value;
+          if (Array.isArray(value)) {
+            shards.push(value as GamePreference[]);
+          }
+        }
+      }
+    }
   }
 
-  const stored = await chrome.storage.sync.get(keys);
-  const shards: GamePreference[][] = keys.map((key) => {
-    const value = stored[key];
-    return Array.isArray(value) ? (value as GamePreference[]) : [];
-  });
-
-  return unpackShards(shards);
+  return {
+    settings,
+    needsSettingsWrite,
+    legacyKeysToRemove,
+    meta,
+    prefs: unpackShards(shards),
+    existingShards
+  };
 }
 
 export async function getGamePreferences(): Promise<
   Record<string, GamePreference>
 > {
-  return readGamePreferencesUnlocked();
+  const bundle = await readSyncBundleUnlocked();
+  return bundle.prefs;
 }
 
 async function writeGamePreferencesUnlocked(
-  entries: GamePreference[]
+  entries: GamePreference[],
+  preloadedBundle?: SyncBundle
 ): Promise<Record<string, GamePreference>> {
-  const [prevMeta, currentSettings] = await Promise.all([
-    readGamesMetaUnlocked(),
-    readSettingsUnlocked()
-  ]);
+  const bundle = preloadedBundle ?? (await readSyncBundleUnlocked());
+  const prevMeta = bundle.meta;
+  const currentSettings = bundle.settings;
+  const existingShards = bundle.existingShards;
   const prevShardCount = prevMeta?.shardCount ?? 0;
-
-  let existingShards: Record<string, unknown> = {};
-  if (prevShardCount > 0) {
-    const existingKeys: string[] = [];
-    for (let i = 0; i < prevShardCount; i += 1) {
-      existingKeys.push(shardKey(i));
-    }
-    existingShards = await chrome.storage.sync.get(existingKeys);
-  }
 
   const shards = packShards(entries, MAX_SHARD_BYTES);
   const nextMeta: GamesMeta = {
@@ -578,32 +696,102 @@ async function writeGamePreferencesUnlocked(
     );
   }
 
-  const hasStaleShards = prevShardCount > shards.length;
+  const staleKeys: string[] = [];
+  if (prevShardCount > shards.length) {
+    if (prevShardCount <= MAX_CONTIGUOUS_SHARD_SCAN) {
+      for (let i = shards.length; i < prevShardCount; i += 1) {
+        staleKeys.push(shardKey(i));
+      }
+    } else {
+      for (const existingKey of Object.keys(existingShards)) {
+        const suffix = existingKey.slice(GAMES_SHARD_PREFIX.length);
+        const idx = Number(suffix);
+        if (Number.isInteger(idx) && idx >= shards.length) {
+          staleKeys.push(existingKey);
+        }
+      }
+    }
+  }
+
+  const hasStaleShards = staleKeys.length > 0;
   if (hasStaleShards) {
     // Clear tail shards in the same `set` batch as the updated metadata so a
     // cold-wake service worker sees their `oldValue` in `onStorageChanged`
     // before the follow-up `remove` deletes them (preventing false re-seeding).
-    for (let i = shards.length; i < prevShardCount; i += 1) {
-      payload[shardKey(i)] = [];
+    for (const staleKey of staleKeys) {
+      payload[staleKey] = [];
     }
   }
   if (!prevMeta || hasChangedShard || hasStaleShards) {
     payload[GAMES_META_KEY] = nextMeta;
+  }
+  if (bundle.needsSettingsWrite) {
+    payload[SETTINGS_KEY] = currentSettings;
   }
 
   if (Object.keys(payload).length > 0) {
     await chrome.storage.sync.set(payload);
   }
 
-  if (hasStaleShards) {
-    const staleKeys: string[] = [];
-    for (let i = shards.length; i < prevShardCount; i += 1) {
-      staleKeys.push(shardKey(i));
-    }
-    await chrome.storage.sync.remove(staleKeys);
+  const keysToRemove =
+    bundle.legacyKeysToRemove.length > 0
+      ? [...staleKeys, ...bundle.legacyKeysToRemove]
+      : staleKeys;
+  if (keysToRemove.length > 0) {
+    await chrome.storage.sync.remove(keysToRemove);
   }
 
   return unpackShards(shards);
+}
+
+function buildGameIdIndex(
+  prefs: Record<string, GamePreference>
+): Map<string, Set<string>> {
+  const index = new Map<string, Set<string>>();
+  for (const entry of Object.values(prefs)) {
+    if (!entry.twitchGameId) {
+      continue;
+    }
+    let keys = index.get(entry.twitchGameId);
+    if (!keys) {
+      keys = new Set<string>();
+      index.set(entry.twitchGameId, keys);
+    }
+    keys.add(entry.key);
+  }
+  return index;
+}
+
+function indexAddPref(
+  index: Map<string, Set<string>>,
+  entry: GamePreference
+): void {
+  if (!entry.twitchGameId) {
+    return;
+  }
+  let keys = index.get(entry.twitchGameId);
+  if (!keys) {
+    keys = new Set<string>();
+    index.set(entry.twitchGameId, keys);
+  }
+  keys.add(entry.key);
+}
+
+function indexRemovePref(
+  index: Map<string, Set<string>>,
+  entry: GamePreference | undefined
+): void {
+  if (!entry?.twitchGameId) {
+    return;
+  }
+  const keys = index.get(entry.twitchGameId);
+  if (!keys) {
+    return;
+  }
+  keys.delete(entry.key);
+  if (keys.size === 0) {
+    index.delete(entry.twitchGameId);
+  }
 }
 
 type PendingPrefMutation =
@@ -621,12 +809,15 @@ let prefFlushScheduled = false;
 
 function applyPrefMutation(
   current: Record<string, GamePreference>,
+  idIndex: Map<string, Set<string>>,
   mutation: PendingPrefMutation
 ): boolean {
   if (mutation.kind === "remove") {
-    if (!(mutation.key in current)) {
+    const existing = getOwnProp(current, mutation.key);
+    if (!existing) {
       return false;
     }
+    indexRemovePref(idIndex, existing);
     delete current[mutation.key];
     return true;
   }
@@ -636,25 +827,41 @@ function applyPrefMutation(
     return false;
   }
 
-  let inheritedSlug = current[sanitized.key]?.slug;
-  if (sanitized.twitchGameId) {
-    for (const [existingKey, existingEntry] of Object.entries(current)) {
-      if (
-        existingEntry.twitchGameId === sanitized.twitchGameId &&
-        existingKey !== sanitized.key
-      ) {
-        if (!inheritedSlug && existingEntry.slug) {
-          inheritedSlug = existingEntry.slug;
+  const existingSameKey = getOwnProp(current, sanitized.key);
+  const resolvedTwitchGameId =
+    sanitized.twitchGameId ?? existingSameKey?.twitchGameId;
+  let inheritedSlug = sanitized.slug ?? existingSameKey?.slug;
+
+  if (resolvedTwitchGameId) {
+    const indexedKeys = idIndex.get(resolvedTwitchGameId);
+    if (indexedKeys) {
+      for (const existingKey of Array.from(indexedKeys)) {
+        if (existingKey === sanitized.key) {
+          continue;
         }
-        delete current[existingKey];
+        const existingEntry = getOwnProp(current, existingKey);
+        if (existingEntry) {
+          if (!inheritedSlug && existingEntry.slug) {
+            inheritedSlug = existingEntry.slug;
+          }
+          indexRemovePref(idIndex, existingEntry);
+          delete current[existingKey];
+        }
       }
     }
   }
 
-  current[sanitized.key] = sanitizeGamePreference({
+  if (existingSameKey) {
+    indexRemovePref(idIndex, existingSameKey);
+  }
+
+  const nextEntry = sanitizeGamePreference({
     ...sanitized,
-    ...(!sanitized.slug && inheritedSlug ? { slug: inheritedSlug } : {})
+    ...(resolvedTwitchGameId ? { twitchGameId: resolvedTwitchGameId } : {}),
+    ...(inheritedSlug ? { slug: inheritedSlug } : {})
   });
+  setOwnProp(current, nextEntry.key, nextEntry);
+  indexAddPref(idIndex, nextEntry);
   return true;
 }
 
@@ -674,15 +881,17 @@ function enqueuePrefMutation(
       prefFlushScheduled = false;
 
       try {
-        const current = await readGamePreferencesUnlocked();
+        const bundle = await readSyncBundleUnlocked();
+        const current = bundle.prefs;
+        const idIndex = buildGameIdIndex(current);
         let changed = false;
         for (const item of batch) {
-          if (applyPrefMutation(current, item.mutation)) {
+          if (applyPrefMutation(current, idIndex, item.mutation)) {
             changed = true;
           }
         }
         const finalPrefs = changed
-          ? await writeGamePreferencesUnlocked(Object.values(current))
+          ? await writeGamePreferencesUnlocked(Object.values(current), bundle)
           : current;
         for (const item of batch) {
           item.resolve(finalPrefs);
@@ -719,35 +928,44 @@ export async function mergeGamePreferences(
   entries: GamePreference[]
 ): Promise<Record<string, GamePreference>> {
   return withSyncLock(async () => {
-    const current = await readGamePreferencesUnlocked();
+    const bundle = await readSyncBundleUnlocked();
+    const current = bundle.prefs;
+    const idIndex = buildGameIdIndex(current);
     const dedupedIncoming = dedupePreferencesByTwitchGameId(entries);
 
     for (const incoming of dedupedIncoming) {
-      const existingByKey = current[incoming.key];
+      const existingByKey = getOwnProp(current, incoming.key);
       let existingById: GamePreference | undefined;
       const duplicateIdKeys: string[] = [];
+
       if (incoming.twitchGameId) {
-        for (const candidate of Object.values(current)) {
-          if (candidate.twitchGameId !== incoming.twitchGameId) {
-            continue;
-          }
-          if (!existingById || candidate.updatedAt > existingById.updatedAt) {
-            existingById = candidate;
-          }
-          if (candidate.key !== incoming.key) {
-            duplicateIdKeys.push(candidate.key);
+        const indexedKeys = idIndex.get(incoming.twitchGameId);
+        if (indexedKeys) {
+          for (const candidateKey of indexedKeys) {
+            const candidate = getOwnProp(current, candidateKey);
+            if (!candidate) {
+              continue;
+            }
+            if (!existingById || candidate.updatedAt > existingById.updatedAt) {
+              existingById = candidate;
+            }
+            if (candidate.key !== incoming.key) {
+              duplicateIdKeys.push(candidate.key);
+            }
           }
         }
       }
 
       if (!existingByKey && !existingById) {
-        current[incoming.key] = incoming;
+        setOwnProp(current, incoming.key, incoming);
+        indexAddPref(idIndex, incoming);
         continue;
       }
 
       if (existingById && existingById.key !== incoming.key) {
         if (incoming.updatedAt >= existingById.updatedAt) {
           for (const dupKey of duplicateIdKeys) {
+            indexRemovePref(idIndex, getOwnProp(current, dupKey));
             delete current[dupKey];
           }
           let winner = sanitizeGamePreference({
@@ -757,26 +975,31 @@ export async function mergeGamePreferences(
               : {})
           });
           if (existingByKey) {
+            indexRemovePref(idIndex, existingByKey);
             winner = pickPreferredEntry(existingByKey, winner);
           }
-          current[winner.key] = winner;
+          setOwnProp(current, winner.key, winner);
+          indexAddPref(idIndex, winner);
         }
         continue;
       }
 
       const existing = existingByKey ?? existingById!;
       if (incoming.updatedAt >= existing.updatedAt) {
-        current[existing.key] = sanitizeGamePreference({
+        indexRemovePref(idIndex, existing);
+        const updated = sanitizeGamePreference({
           ...incoming,
           ...(!incoming.twitchGameId && existing.twitchGameId
             ? { twitchGameId: existing.twitchGameId }
             : {}),
           ...(!incoming.slug && existing.slug ? { slug: existing.slug } : {})
         });
+        setOwnProp(current, existing.key, updated);
+        indexAddPref(idIndex, updated);
       }
     }
 
-    return writeGamePreferencesUnlocked(Object.values(current));
+    return writeGamePreferencesUnlocked(Object.values(current), bundle);
   });
 }
 
@@ -794,7 +1017,9 @@ export async function patchExistingGamePreferences(
   }
 
   return withSyncLock(async () => {
-    const current = await readGamePreferencesUnlocked();
+    const bundle = await readSyncBundleUnlocked();
+    const current = bundle.prefs;
+    const idIndex = buildGameIdIndex(current);
     let changed = false;
 
     for (const patch of patches) {
@@ -815,15 +1040,19 @@ export async function patchExistingGamePreferences(
       const matchingEntries: GamePreference[] = [];
       const seenKeys = new Set<string>();
       if (normalizedPatchGameId) {
-        for (const entry of Object.values(current)) {
-          if (entry.twitchGameId === normalizedPatchGameId) {
-            matchingEntries.push(entry);
-            seenKeys.add(entry.key);
+        const indexedKeys = idIndex.get(normalizedPatchGameId);
+        if (indexedKeys) {
+          for (const candidateKey of indexedKeys) {
+            const entry = getOwnProp(current, candidateKey);
+            if (entry) {
+              matchingEntries.push(entry);
+              seenKeys.add(entry.key);
+            }
           }
         }
       }
 
-      const keyMatch = current[trimmedPatchKey];
+      const keyMatch = getOwnProp(current, trimmedPatchKey);
       if (
         keyMatch &&
         !seenKeys.has(keyMatch.key) &&
@@ -882,12 +1111,12 @@ export async function patchExistingGamePreferences(
 
       const duplicateKeys: string[] = [];
       if (targetGameId) {
-        for (const [existingKey, existingEntry] of Object.entries(current)) {
-          if (
-            existingEntry.twitchGameId === targetGameId &&
-            existingKey !== finalKey
-          ) {
-            duplicateKeys.push(existingKey);
+        const indexedKeys = idIndex.get(targetGameId);
+        if (indexedKeys) {
+          for (const existingKey of indexedKeys) {
+            if (existingKey !== finalKey && hasOwn(current, existingKey)) {
+              duplicateKeys.push(existingKey);
+            }
           }
         }
       }
@@ -905,17 +1134,21 @@ export async function patchExistingGamePreferences(
         nextSlug ??
         target.slug ??
         duplicateKeys
-          .map((dupKey) => current[dupKey]?.slug)
+          .map((dupKey) => getOwnProp(current, dupKey)?.slug)
           .find((slug): slug is string => Boolean(slug));
 
       for (const dupKey of duplicateKeys) {
+        indexRemovePref(idIndex, getOwnProp(current, dupKey));
         delete current[dupKey];
       }
       if (isRename) {
+        indexRemovePref(idIndex, getOwnProp(current, target.key));
         delete current[target.key];
+      } else {
+        indexRemovePref(idIndex, getOwnProp(current, finalKey));
       }
 
-      current[finalKey] = sanitizeGamePreference({
+      const updatedEntry = sanitizeGamePreference({
         ...target,
         key: finalKey,
         displayName: nextDisplayName,
@@ -926,6 +1159,8 @@ export async function patchExistingGamePreferences(
             ? patch.updatedAt
             : Date.now()
       });
+      setOwnProp(current, finalKey, updatedEntry);
+      indexAddPref(idIndex, updatedEntry);
       changed = true;
     }
 
@@ -933,18 +1168,132 @@ export async function patchExistingGamePreferences(
       return current;
     }
 
-    return writeGamePreferencesUnlocked(Object.values(current));
+    return writeGamePreferencesUnlocked(Object.values(current), bundle);
   });
+}
+
+function isValidWatchDropStatus(
+  drop: unknown
+): drop is CampaignCache["campaigns"][number]["watchDrops"][number] {
+  return (
+    isPlainRecord(drop) &&
+    typeof drop.id === "string" &&
+    typeof drop.name === "string" &&
+    typeof drop.requiredMinutesWatched === "number" &&
+    Number.isFinite(drop.requiredMinutesWatched) &&
+    typeof drop.currentMinutesWatched === "number" &&
+    Number.isFinite(drop.currentMinutesWatched) &&
+    typeof drop.isClaimed === "boolean" &&
+    typeof drop.isCollected === "boolean"
+  );
 }
 
 export async function getCampaignCache(): Promise<CampaignCache | null> {
   const key = getCampaignCacheKey();
   const stored = await chrome.storage.local.get(key);
-  const cache = stored[key];
-  if (!cache || typeof cache !== "object") {
+  const raw = stored[key];
+  if (!isPlainRecord(raw)) {
     return null;
   }
-  return cache as CampaignCache;
+
+  const authState = raw.authState;
+  if (
+    authState !== "authenticated" &&
+    authState !== "logged_out" &&
+    authState !== "error"
+  ) {
+    return null;
+  }
+
+  const fetchedAt =
+    typeof raw.fetchedAt === "number" && Number.isFinite(raw.fetchedAt)
+      ? raw.fetchedAt
+      : 0;
+
+  const campaigns: CampaignCache["campaigns"] = [];
+  if (Array.isArray(raw.campaigns)) {
+    for (const item of raw.campaigns) {
+      if (
+        !isPlainRecord(item) ||
+        typeof item.id !== "string" ||
+        typeof item.name !== "string" ||
+        typeof item.gameId !== "string" ||
+        typeof item.gameKey !== "string" ||
+        typeof item.gameName !== "string" ||
+        typeof item.startAt !== "string" ||
+        typeof item.endAt !== "string" ||
+        (item.status !== "ACTIVE" &&
+          item.status !== "UPCOMING" &&
+          item.status !== "EXPIRED")
+      ) {
+        continue;
+      }
+
+      const rawDrops = item.watchDrops;
+      let normalizedDrops: CampaignCache["campaigns"][number]["watchDrops"];
+      let needsClone = false;
+
+      if (!Array.isArray(rawDrops)) {
+        normalizedDrops = [];
+        needsClone = true;
+      } else {
+        const filteredDrops = rawDrops.filter(isValidWatchDropStatus);
+        if (filteredDrops.length !== rawDrops.length) {
+          normalizedDrops = filteredDrops;
+          needsClone = true;
+        } else {
+          normalizedDrops = rawDrops;
+        }
+      }
+
+      const rawSubCount = item.ignoredSubDropCount;
+      const validSubCount =
+        typeof rawSubCount === "number" && Number.isFinite(rawSubCount)
+          ? rawSubCount
+          : 0;
+      if (validSubCount !== rawSubCount) {
+        needsClone = true;
+      }
+
+      if (needsClone) {
+        campaigns.push({
+          ...(item as unknown as CampaignCache["campaigns"][number]),
+          watchDrops: normalizedDrops,
+          ignoredSubDropCount: validSubCount
+        });
+      } else {
+        campaigns.push(item as unknown as CampaignCache["campaigns"][number]);
+      }
+    }
+  }
+
+  const normalized: CampaignCache = {
+    fetchedAt,
+    source: "gql",
+    authState,
+    campaigns
+  };
+
+  if (typeof raw.errorMessage === "string") {
+    normalized.errorMessage = raw.errorMessage;
+  }
+  if (typeof raw.partialFailure === "boolean") {
+    normalized.partialFailure = raw.partialFailure;
+  }
+  if (typeof raw.warningMessage === "string") {
+    normalized.warningMessage = raw.warningMessage;
+  }
+  if (
+    typeof raw.lastAttemptedAt === "number" &&
+    Number.isFinite(raw.lastAttemptedAt)
+  ) {
+    normalized.lastAttemptedAt = raw.lastAttemptedAt;
+  }
+  if (typeof raw.lastErrorAt === "number" && Number.isFinite(raw.lastErrorAt)) {
+    normalized.lastErrorAt = raw.lastErrorAt;
+  }
+
+  return normalized;
 }
 
 export async function saveCampaignCache(cache: CampaignCache): Promise<void> {
@@ -971,7 +1320,7 @@ export function pruneNotifiedMap(
       Number.isFinite(notifiedAt) &&
       (notifiedAt >= cutoff || Boolean(activeSet?.has(campaignId)))
     ) {
-      pruned[campaignId] = notifiedAt;
+      setOwnProp(pruned, campaignId, notifiedAt);
     }
   }
   return pruned;
@@ -1012,7 +1361,7 @@ export async function markCampaignsNotified(
     const current = await getNotifiedCampaignIds(nowMs, activeCampaignIds);
     for (const id of ids) {
       if (id) {
-        current[id] = nowMs;
+        setOwnProp(current, id, nowMs);
       }
     }
     await chrome.storage.local.set({ [key]: current });

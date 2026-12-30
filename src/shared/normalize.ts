@@ -28,19 +28,178 @@ export function normalizeGameKey(name: string): string {
 }
 
 /**
- * Matches a game against stored preferences.
+ * Precomputed lookup index for O(1) preference matching across campaigns.
+ */
+export interface PreferenceIndex {
+  byTwitchGameId: Map<string, GamePreference>;
+  byKey: Map<string, GamePreference>;
+  byNormalizedDisplayName: Map<string, GamePreference>;
+}
+
+interface CachedPreferenceIndex {
+  index: PreferenceIndex;
+  isDeepFrozen: boolean;
+  keys: string[];
+  entries: GamePreference[];
+  twitchGameIds: Array<string | undefined>;
+  prefKeys: string[];
+  displayNames: string[];
+  statuses: GamePreference["status"][];
+}
+
+const preferenceIndexCache = new WeakMap<
+  Record<string, GamePreference>,
+  CachedPreferenceIndex
+>();
+
+function createPreferenceIndex(
+  prefs: Record<string, GamePreference>
+): PreferenceIndex {
+  const byTwitchGameId = new Map<string, GamePreference>();
+  const byKey = new Map<string, GamePreference>();
+  const byNormalizedDisplayName = new Map<string, GamePreference>();
+
+  for (const mapKey in prefs) {
+    if (!Object.prototype.hasOwnProperty.call(prefs, mapKey)) {
+      continue;
+    }
+    const entry = prefs[mapKey];
+    if (!entry) {
+      continue;
+    }
+
+    if (entry.twitchGameId && !byTwitchGameId.has(entry.twitchGameId)) {
+      byTwitchGameId.set(entry.twitchGameId, entry);
+    }
+
+    if (!byKey.has(mapKey)) {
+      byKey.set(mapKey, entry);
+    }
+    if (entry.key && !byKey.has(entry.key)) {
+      byKey.set(entry.key, entry);
+    }
+
+    const normalizedDisplayName = normalizeGameKey(entry.displayName);
+    if (normalizedDisplayName && !byNormalizedDisplayName.has(normalizedDisplayName)) {
+      byNormalizedDisplayName.set(normalizedDisplayName, entry);
+    }
+  }
+
+  return {
+    byTwitchGameId,
+    byKey,
+    byNormalizedDisplayName
+  };
+}
+
+function isCachedIndexValid(
+  prefs: Record<string, GamePreference>,
+  cached: CachedPreferenceIndex
+): boolean {
+  if (cached.isDeepFrozen) {
+    return true;
+  }
+
+  let count = 0;
+  const { keys, entries, twitchGameIds, prefKeys, displayNames, statuses } = cached;
+
+  for (const k in prefs) {
+    if (!Object.prototype.hasOwnProperty.call(prefs, k)) {
+      continue;
+    }
+    if (count >= keys.length || keys[count] !== k) {
+      return false;
+    }
+    const entry = prefs[k];
+    if (entry !== entries[count]) {
+      return false;
+    }
+    if (
+      entry &&
+      (entry.twitchGameId !== twitchGameIds[count] ||
+        entry.key !== prefKeys[count] ||
+        entry.displayName !== displayNames[count] ||
+        entry.status !== statuses[count])
+    ) {
+      return false;
+    }
+    count += 1;
+  }
+
+  return count === keys.length;
+}
+
+function snapshotPreferenceIndex(
+  prefs: Record<string, GamePreference>,
+  index: PreferenceIndex
+): CachedPreferenceIndex {
+  const keys: string[] = [];
+  const entries: GamePreference[] = [];
+  const twitchGameIds: Array<string | undefined> = [];
+  const prefKeys: string[] = [];
+  const displayNames: string[] = [];
+  const statuses: GamePreference["status"][] = [];
+  let isDeepFrozen = Object.isFrozen(prefs);
+
+  for (const k in prefs) {
+    if (!Object.prototype.hasOwnProperty.call(prefs, k)) {
+      continue;
+    }
+    const entry = prefs[k];
+    if (isDeepFrozen && entry && !Object.isFrozen(entry)) {
+      isDeepFrozen = false;
+    }
+    keys.push(k);
+    entries.push(entry);
+    twitchGameIds.push(entry?.twitchGameId);
+    prefKeys.push(entry?.key ?? "");
+    displayNames.push(entry?.displayName ?? "");
+    statuses.push(entry?.status ?? "followed");
+  }
+
+  return {
+    index,
+    isDeepFrozen,
+    keys,
+    entries,
+    twitchGameIds,
+    prefKeys,
+    displayNames,
+    statuses
+  };
+}
+
+/**
+ * Builds an O(1) lookup index for a preference map and refreshes its WeakMap entry.
+ */
+export function buildPreferenceIndex(
+  prefs: Record<string, GamePreference>
+): PreferenceIndex {
+  const index = createPreferenceIndex(prefs);
+  preferenceIndexCache.set(prefs, snapshotPreferenceIndex(prefs, index));
+  return index;
+}
+
+function getMemoizedPreferenceIndex(
+  prefs: Record<string, GamePreference>
+): PreferenceIndex {
+  const cached = preferenceIndexCache.get(prefs);
+  if (cached && isCachedIndexValid(prefs, cached)) {
+    return cached.index;
+  }
+  return buildPreferenceIndex(prefs);
+}
+
+/**
+ * Matches a game against a prebuilt `PreferenceIndex` in O(1) time.
  * Checks `twitchGameId` first when present, then falls back to `normalizeGameKey(game.name)`.
  */
-export function matchGamePreference(
+export function matchGamePreferenceFromIndex(
   game: { id?: string; name: string },
-  prefs: Record<string, GamePreference>
+  index: PreferenceIndex
 ): GamePreference | undefined {
-  const entries = Object.values(prefs);
-
   if (game.id) {
-    const byId = entries.find(
-      (entry) => Boolean(entry.twitchGameId) && entry.twitchGameId === game.id
-    );
+    const byId = index.byTwitchGameId.get(game.id);
     if (byId) {
       return byId;
     }
@@ -51,14 +210,20 @@ export function matchGamePreference(
     return undefined;
   }
 
-  const direct = prefs[key];
-  if (direct) {
-    return direct;
-  }
+  return index.byKey.get(key) ?? index.byNormalizedDisplayName.get(key);
+}
 
-  return entries.find(
-    (entry) => entry.key === key || normalizeGameKey(entry.displayName) === key
-  );
+/**
+ * Matches a game against stored preferences.
+ * Checks `twitchGameId` first when present, then falls back to `normalizeGameKey(game.name)`.
+ */
+export function matchGamePreference(
+  game: { id?: string; name: string },
+  prefs: Record<string, GamePreference>,
+  index?: PreferenceIndex
+): GamePreference | undefined {
+  const resolvedIndex = index ?? getMemoizedPreferenceIndex(prefs);
+  return matchGamePreferenceFromIndex(game, resolvedIndex);
 }
 
 /**
@@ -123,6 +288,61 @@ export function formatRelativeTime(
   return `${days}d ago`;
 }
 
+type DateFormatStyle = "year" | "monthDay" | "monthDayYear" | "full";
+
+const MAX_FORMATTER_CACHE_SIZE = 64;
+const dateFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getDateTimeFormatter(
+  locale: string | undefined,
+  timeZone: string | undefined,
+  style: DateFormatStyle
+): Intl.DateTimeFormat {
+  const cacheKey = `${locale ?? ""}\0${timeZone ?? ""}\0${style}`;
+  const cached = dateFormatterCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+
+  let formatOptions: Intl.DateTimeFormatOptions;
+  switch (style) {
+    case "year":
+      formatOptions = { year: "numeric", timeZone };
+      break;
+    case "monthDay":
+      formatOptions = { month: "short", day: "numeric", timeZone };
+      break;
+    case "monthDayYear":
+      formatOptions = {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+        timeZone
+      };
+      break;
+    case "full":
+      formatOptions = {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+        timeZone
+      };
+      break;
+  }
+
+  const formatter = new Intl.DateTimeFormat(locale, formatOptions);
+  if (dateFormatterCache.size >= MAX_FORMATTER_CACHE_SIZE) {
+    const oldestKey = dateFormatterCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      dateFormatterCache.delete(oldestKey);
+    }
+  }
+  dateFormatterCache.set(cacheKey, formatter);
+  return formatter;
+}
+
 /**
  * Formats an ISO campaign end timestamp for compact popup display
  * (e.g. "Dec 28", or "Jan 5, 2027" when in a different calendar year).
@@ -137,25 +357,20 @@ export function formatEndDate(
     return null;
   }
 
-  const yearFormatter = new Intl.DateTimeFormat(options?.locale, {
-    year: "numeric",
-    timeZone: options?.timeZone
-  });
-  const endYear = yearFormatter.format(new Date(ts));
+  const yearFormatter = getDateTimeFormatter(
+    options?.locale,
+    options?.timeZone,
+    "year"
+  );
+  const endDate = new Date(ts);
+  const endYear = yearFormatter.format(endDate);
   const nowYear = yearFormatter.format(new Date(nowMs));
 
-  const formatOptions: Intl.DateTimeFormatOptions =
-    endYear === nowYear
-      ? { month: "short", day: "numeric", timeZone: options?.timeZone }
-      : {
-          month: "short",
-          day: "numeric",
-          year: "numeric",
-          timeZone: options?.timeZone
-        };
+  const style: DateFormatStyle =
+    endYear === nowYear ? "monthDay" : "monthDayYear";
 
-  return new Intl.DateTimeFormat(options?.locale, formatOptions).format(
-    new Date(ts)
+  return getDateTimeFormatter(options?.locale, options?.timeZone, style).format(
+    endDate
   );
 }
 
@@ -171,12 +386,7 @@ export function formatEndDateFull(
     return null;
   }
 
-  return new Intl.DateTimeFormat(options?.locale, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-    timeZone: options?.timeZone
-  }).format(new Date(ts));
+  return getDateTimeFormatter(options?.locale, options?.timeZone, "full").format(
+    new Date(ts)
+  );
 }
