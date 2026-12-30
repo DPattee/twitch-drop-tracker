@@ -490,6 +490,44 @@ describe("Gate 2 Challenger Empirical Probes", () => {
 
       expect(ctrl1).not.toBe(ctrl2);
       expect(document.querySelectorAll(".tdt-row-controls")).toHaveLength(2);
+
+      // Re-mount both rows with updated state/handlers and verify stable, non-colliding re-use
+      const onFollow1 = vi.fn();
+      const onFollow2 = vi.fn();
+      const ctrl1Remount = mountRowControls(
+        rows[0],
+        {
+          preference: "ignored",
+          isTempRevealed: false,
+          shouldDim: false,
+          isEndingSoon: false,
+          msRemaining: 50_000,
+          totalWatchDrops: 2,
+          collectedWatchDrops: 2,
+          gameName: "VALORANT"
+        },
+        { onToggleFollow: onFollow1, onToggleIgnore: () => {} }
+      );
+      const ctrl2Remount = mountRowControls(
+        rows[1],
+        {
+          preference: "followed",
+          isTempRevealed: false,
+          shouldDim: false,
+          isEndingSoon: true,
+          msRemaining: 10_000,
+          totalWatchDrops: 3,
+          collectedWatchDrops: 2,
+          gameName: "VALORANT"
+        },
+        { onToggleFollow: onFollow2, onToggleIgnore: () => {} }
+      );
+      expect(ctrl1Remount).toBe(ctrl1);
+      expect(ctrl2Remount).toBe(ctrl2);
+      ctrl1Remount.querySelector<HTMLButtonElement>(".tdt-btn-follow")?.click();
+      ctrl2Remount.querySelector<HTMLButtonElement>(".tdt-btn-follow")?.click();
+      expect(onFollow1).toHaveBeenCalledTimes(1);
+      expect(onFollow2).toHaveBeenCalledTimes(1);
     });
 
     it("parseFallbackEndDate handles Dec->Jan rollovers, leap years, timezones, ambiguous slash locales, and non-date ratios", () => {
@@ -1014,6 +1052,35 @@ describe("Gate 2 Challenger Empirical Probes", () => {
       expect(syncArea.set).toHaveBeenCalledTimes(1); // only from replaceAllGamePreferences([])
     });
 
+    it("handles Object.prototype method-name keys (toString, valueOf, hasOwnProperty) safely across set/merge/patch/remove", async () => {
+      await replaceAllGamePreferences([]);
+      const protoKeys = ["toString", "valueOf", "hasOwnProperty"];
+
+      // Missing proto keys should not trigger false matches on patch or remove
+      const patchedEmpty = await patchExistingGamePreferences(
+        protoKeys.map((k) => ({ key: k, twitchGameId: `id-${k}`, slug: k }))
+      );
+      expect(Object.keys(patchedEmpty)).toHaveLength(0);
+      for (const k of protoKeys) {
+        const afterRemove = await removeGamePreference(k);
+        expect(Object.keys(afterRemove)).toHaveLength(0);
+      }
+
+      // Merging and setting proto keys preserves all as own properties
+      const merged = await mergeGamePreferences(
+        protoKeys.map((k, idx) => ({
+          key: k,
+          displayName: k,
+          status: "followed" as const,
+          updatedAt: 1000 + idx
+        }))
+      );
+      for (const k of protoKeys) {
+        expect(Object.prototype.hasOwnProperty.call(merged, k)).toBe(true);
+        expect(matchGamePreference({ name: k }, merged)?.key).toBe(k);
+      }
+    });
+
     it("PROBE: __proto__ key in unpackShards / setGamePreference pollutes Object prototype instead of storing own property safely", async () => {
       const unpacked = unpackShards([
         [
@@ -1077,6 +1144,58 @@ describe("Gate 2 Challenger Empirical Probes", () => {
       expect(() =>
         evaluateAllCampaigns(cache?.campaigns ?? [], prefs)
       ).not.toThrow();
+    });
+
+    it("normalizes partial/mixed watchDrops and bad ignoredSubDropCount in getCampaignCache edge shapes", async () => {
+      localArea._raw.set(CAMPAIGN_CACHE_KEY, {
+        fetchedAt: 1_700_000_000_000,
+        source: "gql",
+        authState: "authenticated",
+        campaigns: [
+          {
+            id: "partial-valid",
+            name: "Mixed Drops",
+            status: "ACTIVE",
+            gameId: "g-1",
+            gameKey: "valorant",
+            gameName: "VALORANT",
+            startAt: "2026-12-20T00:00:00.000Z",
+            endAt: "2026-12-30T00:00:00.000Z",
+            watchDrops: [
+              null,
+              { id: "bad", name: "Missing fields" },
+              {
+                id: "good-drop",
+                name: "Good Drop",
+                requiredMinutesWatched: 60,
+                currentMinutesWatched: 15,
+                isClaimed: false,
+                isCollected: false
+              }
+            ],
+            ignoredSubDropCount: Number.NaN
+          },
+          {
+            id: "bad-status",
+            name: "Bad Status",
+            status: "UNKNOWN",
+            gameId: "g-2",
+            gameKey: "other",
+            gameName: "Other",
+            startAt: "",
+            endAt: "",
+            watchDrops: [],
+            ignoredSubDropCount: 0
+          }
+        ]
+      });
+
+      const cache = await getCampaignCache();
+      expect(cache?.campaigns).toHaveLength(1);
+      expect(cache?.campaigns[0].id).toBe("partial-valid");
+      expect(cache?.campaigns[0].watchDrops).toHaveLength(1);
+      expect(cache?.campaigns[0].watchDrops[0].id).toBe("good-drop");
+      expect(cache?.campaigns[0].ignoredSubDropCount).toBe(0);
     });
 
     it("prevents XSS payloads in gameName, campaignName, slug, and errorMessage across domParser and popup", async () => {
