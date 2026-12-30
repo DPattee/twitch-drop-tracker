@@ -16,11 +16,12 @@ This extension uses strict TypeScript, `esbuild`, and Vitest with `jsdom` (Manif
 
 ```bash
 npm install
-npm run build          # Dev build into dist/ (stamped version_name + "(Dev)" label)
-npm run build:release  # Clean release build into dist/ for Chrome Web Store
-npm run watch          # Watch TS/assets and re-stamp dist/manifest.json on rebuild
-npm run typecheck      # Run strict TypeScript typechecking
-npm test               # Run Vitest unit tests
+npm run build            # Dev build into dist/ (stamped version_name + "(Dev)" label)
+npm run build:release    # Clean release build into dist/ for Chrome Web Store
+npm run package:release  # Build release and create release/twitch-drop-tracker-v<version>.zip
+npm run watch            # Watch TS/assets and re-stamp dist/manifest.json on rebuild
+npm run typecheck        # Run strict TypeScript typechecking
+npm test                 # Run Vitest unit tests
 ```
 
 ## Loading in Chrome
@@ -36,5 +37,6 @@ npm test               # Run Vitest unit tests
 
 Version `0.3.0` (Manifest V3) — **Feature-complete through Phase 5**. All core requirements (`REQ-01`–`REQ-09`) are implemented and verified, along with follow-up UX enhancements including campaign end dates in the popup, clearer per-game row controls, temporary followed-only filtering, and refreshed extension icons.
 
-- **Automated checks**: Strict TypeScript typechecking (`npm run typecheck`) and **77 passing unit/`jsdom` tests across 7 test suites** (`campaignEvaluator`, `domParser`, `manifestVersion`, `normalize`, `rowVisibility`, `storage`, `twitchGql`).
+- **Automated checks**: Strict TypeScript typechecking (`npm run typecheck`) and **180 passing unit/`jsdom` tests across 12 test suites** (`background`, `campaignEvaluator`, `content`, `domParser`, `manifestVersion`, `normalize`, `options`, `popup`, `rowVisibility`, `sanitizeFixture`, `storage`, `twitchGql`). GitHub Actions CI (`.github/workflows/ci.yml`) runs `typecheck`, `test`, and `build:release` on pushes to `main` and pull requests.
+- **Fixtures**: See [docs/FIXTURES.md](docs/FIXTURES.md) for capturing and sanitizing live Twitch DOM/GQL payloads (`scripts/sanitizeFixture.mjs`).
 - **Architecture & history**: See [docs/DESIGN.md](docs/DESIGN.md) for the specification, data contracts, and phase-by-phase progress tracker.
