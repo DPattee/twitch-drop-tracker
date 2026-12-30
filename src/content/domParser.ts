@@ -39,9 +39,11 @@ interface ControlRefs {
   pillsEl: HTMLElement;
   followBtn: HTMLButtonElement;
   ignoreBtn: HTMLButtonElement;
+  pillSignature?: string;
 }
 
 const rowToControlsMap = new WeakMap<HTMLElement, ControlRefs>();
+const controlsToRowMap = new WeakMap<HTMLElement, HTMLElement>();
 const controlsToHandlersMap = new WeakMap<HTMLElement, RowControlHandlers>();
 
 const MONTH_INDEX: Record<string, number> = {
@@ -165,6 +167,29 @@ const ISO_DATE_RE = new RegExp(
   "i"
 );
 
+const LOOKS_LIKE_DATE_RE = new RegExp(
+  `\\b(?:` +
+    `\\d{4}-\\d{1,2}-\\d{1,2}\\b|` +
+    `\\d{1,2}\\/\\d{1,2}\\/\\d{2,4}\\b|` +
+    `${MONTH_NAME_PATTERN}\\.?\\s+\\d{1,2}(?:st|nd|rd|th)?\\b|` +
+    `\\d{1,2}(?:st|nd|rd|th)?\\s+${MONTH_NAME_PATTERN}\\b` +
+    `)`,
+  "i"
+);
+
+const SLASH_DATE_CONTEXT_RE =
+  /(?:^|\s)\d{1,2}\/\d{1,2}(?:\/\d{2,4}|\s*(?:[–—-]|\bto\b)|,?\s*(?:at\s+)?(?:\d{1,2}:\d{2}|\d{1,2}\s*(?:am|pm)\b)|(?:\s+(?:UTC|GMT|PST|PDT|MST|MDT|CST|CDT|EST|EDT|AKST|AKDT|HST|CET|CEST|WET|WEST|EET|EEST|BST|IST|JST|KST|AEST|AEDT|Z|(?:UTC|GMT)?[+-]\d{1,2}(?::?\d{2})?)\b))/i;
+
+const MAX_LOCALE_CACHE_SIZE = 64;
+const dayFirstLocaleCache = new Map<string, boolean>();
+
+function looksLikeDateString(text: string): boolean {
+  if (!text) {
+    return false;
+  }
+  return LOOKS_LIKE_DATE_RE.test(text) || SLASH_DATE_CONTEXT_RE.test(text);
+}
+
 interface ParsedDateParts {
   year?: number;
   month: number; // 0-11
@@ -253,6 +278,13 @@ function cleanDateToken(raw: string): string {
 }
 
 function isDayFirstLocale(locale?: string): boolean {
+  const cacheKey = locale ?? "";
+  const cached = dayFirstLocaleCache.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+
+  let result = false;
   try {
     const parts = new Intl.DateTimeFormat(locale).formatToParts(
       new Date(2026, 11, 25)
@@ -260,7 +292,7 @@ function isDayFirstLocale(locale?: string): boolean {
     const dayIdx = parts.findIndex((part) => part.type === "day");
     const monthIdx = parts.findIndex((part) => part.type === "month");
     if (dayIdx !== -1 && monthIdx !== -1) {
-      return dayIdx < monthIdx;
+      result = dayIdx < monthIdx;
     }
   } catch {
     try {
@@ -270,25 +302,38 @@ function isDayFirstLocale(locale?: string): boolean {
       const dayIdx = parts.findIndex((part) => part.type === "day");
       const monthIdx = parts.findIndex((part) => part.type === "month");
       if (dayIdx !== -1 && monthIdx !== -1) {
-        return dayIdx < monthIdx;
+        result = dayIdx < monthIdx;
       }
     } catch {
-      return false;
+      result = false;
     }
   }
-  return false;
+
+  if (dayFirstLocaleCache.size >= MAX_LOCALE_CACHE_SIZE) {
+    const oldestKey = dayFirstLocaleCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      dayFirstLocaleCache.delete(oldestKey);
+    }
+  }
+  dayFirstLocaleCache.set(cacheKey, result);
+  return result;
 }
 
 function inferSlashDayFirst(tokens: string[], locale?: string): boolean {
+  let sawSlashToken = false;
   let sawDayFirst = false;
   let sawMonthFirst = false;
 
   for (const raw of tokens) {
+    if (!raw.includes("/")) {
+      continue;
+    }
     const cleaned = cleanDateToken(raw);
     const match = cleaned.match(SLASH_DATE_RE);
     if (!match) {
       continue;
     }
+    sawSlashToken = true;
     const first = Number.parseInt(match[1], 10);
     const second = Number.parseInt(match[2], 10);
     if (first > 12 && second <= 12) {
@@ -298,6 +343,9 @@ function inferSlashDayFirst(tokens: string[], locale?: string): boolean {
     }
   }
 
+  if (!sawSlashToken) {
+    return false;
+  }
   if (sawDayFirst && !sawMonthFirst) {
     return true;
   }
@@ -626,17 +674,52 @@ function isInsideChromeLayout(el: Element, scopeRoot: ParentNode): boolean {
 }
 
 function getCleanText(el: Element): string {
-  const clone = el.cloneNode(true) as Element;
-  const injected = clone.querySelectorAll(".tdt-root, .tdt-row-controls");
-  for (const node of Array.from(injected)) {
-    node.remove();
+  const first = el.firstChild;
+  if (!first) {
+    return "";
   }
-  return (clone.textContent ?? "").replace(/\s+/g, " ").trim();
+  if (!first.nextSibling && (first.nodeType === 3 || first.nodeType === 4)) {
+    return (first.nodeValue ?? "").replace(/\s+/g, " ").trim();
+  }
+
+  let result = "";
+  let node: Node | null = first;
+  while (node) {
+    if (node.nodeType === 3 || node.nodeType === 4) {
+      result += node.nodeValue ?? "";
+    } else if (
+      node.nodeType === 1 &&
+      !(node as Element).classList.contains("tdt-root") &&
+      !(node as Element).classList.contains("tdt-row-controls")
+    ) {
+      if (node.firstChild) {
+        node = node.firstChild;
+        continue;
+      }
+    }
+
+    while (node && !node.nextSibling) {
+      node = node.parentNode;
+      if (node === el) {
+        node = null;
+        break;
+      }
+    }
+    if (node) {
+      node = node.nextSibling;
+    }
+  }
+
+  return result.replace(/\s+/g, " ").trim();
 }
 
 function hasVisibleBoxArt(el: Element): boolean {
-  const imgs = Array.from(el.querySelectorAll("img"));
-  return imgs.some((img) => !isInsideExtensionUi(img));
+  for (const img of el.querySelectorAll("img")) {
+    if (!isInsideExtensionUi(img)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isBoilerplateText(text: string): boolean {
@@ -648,48 +731,47 @@ function isBoilerplateText(text: string): boolean {
 }
 
 function findTitleElement(container: HTMLElement): HTMLElement | null {
-  const headings = Array.from(
-    container.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6")
-  ).filter((el) => !isInsideExtensionUi(el));
-
-  for (const heading of headings) {
+  for (const heading of container.querySelectorAll<HTMLElement>(
+    "h1, h2, h3, h4, h5, h6"
+  )) {
+    if (isInsideExtensionUi(heading)) {
+      continue;
+    }
     const text = getCleanText(heading);
     if (text && !isBoilerplateText(text) && text.length <= 120) {
       return heading;
     }
   }
 
-  const targeted = Array.from(
-    container.querySelectorAll<HTMLElement>(
-      "[data-a-target*='title'], [data-a-target*='game'], strong, b"
-    )
-  ).filter((el) => !isInsideExtensionUi(el));
-
-  for (const el of targeted) {
+  for (const el of container.querySelectorAll<HTMLElement>(
+    "[data-a-target*='title'], [data-a-target*='game'], strong, b"
+  )) {
+    if (isInsideExtensionUi(el)) {
+      continue;
+    }
     const text = getCleanText(el);
     if (
       text &&
       !isBoilerplateText(text) &&
       text.length <= 120 &&
-      parseFallbackEndDate(text) === null
+      !looksLikeDateString(text)
     ) {
       return el;
     }
   }
 
   // Last resort: short leaf element with non-date text.
-  const leaves = Array.from(
-    container.querySelectorAll<HTMLElement>("p, span, div")
-  ).filter((el) => !isInsideExtensionUi(el) && el.children.length === 0);
-
-  for (const leaf of leaves) {
+  for (const leaf of container.querySelectorAll<HTMLElement>("p, span, div")) {
+    if (leaf.children.length !== 0 || isInsideExtensionUi(leaf)) {
+      continue;
+    }
     const text = getCleanText(leaf);
     if (
       text &&
       !isBoilerplateText(text) &&
       text.length >= 2 &&
       text.length <= 80 &&
-      parseFallbackEndDate(text) === null
+      !looksLikeDateString(text)
     ) {
       return leaf;
     }
@@ -703,19 +785,18 @@ function extractCampaignName(
   titleEl: HTMLElement,
   gameKey: string
 ): string | undefined {
-  const candidates = Array.from(
-    container.querySelectorAll<HTMLElement>("p, span, h3, h4, h5, h6")
-  ).filter((el) => {
-    if (el === titleEl || el.contains(titleEl) || titleEl.contains(el)) {
-      return false;
+  for (const candidate of container.querySelectorAll<HTMLElement>(
+    "p, span, h3, h4, h5, h6"
+  )) {
+    if (
+      candidate.children.length !== 0 ||
+      candidate === titleEl ||
+      candidate.contains(titleEl) ||
+      titleEl.contains(candidate) ||
+      isInsideExtensionUi(candidate)
+    ) {
+      continue;
     }
-    if (isInsideExtensionUi(el)) {
-      return false;
-    }
-    return el.children.length === 0;
-  });
-
-  for (const candidate of candidates) {
     const text = getCleanText(candidate);
     if (!text || text.length > 120) {
       continue;
@@ -723,7 +804,7 @@ function extractCampaignName(
     if (isBoilerplateText(text)) {
       continue;
     }
-    if (parseFallbackEndDate(text) !== null) {
+    if (looksLikeDateString(text)) {
       continue;
     }
     const candidateKey = normalizeGameKey(text);
@@ -746,23 +827,10 @@ function resolveScopeRoot(root: ParentNode): ParentNode {
   return mainEl ?? root;
 }
 
-function countTriggersInside(el: Element, triggerSet: Set<Element>): number {
-  let count = 0;
-  for (const trigger of triggerSet) {
-    if (el.contains(trigger)) {
-      count += 1;
-      if (count > 1) {
-        return count;
-      }
-    }
-  }
-  return count;
-}
-
 function findRowContainer(
   headerEl: HTMLElement,
   scopeRoot: ParentNode,
-  triggerSet: Set<Element>
+  triggerCountByAncestor: Map<Element, number>
 ): HTMLElement {
   let current: HTMLElement = headerEl;
   const scopeEl = scopeRoot instanceof Element ? scopeRoot : null;
@@ -783,15 +851,21 @@ function findRowContainer(
     ) {
       break;
     }
-    if (countTriggersInside(parent, triggerSet) > 1) {
+    if ((triggerCountByAncestor.get(parent) ?? 0) > 1) {
       break;
     }
     // Avoid climbing up into a section that holds an unrelated heading above this row.
-    const parentHeadings = Array.from(
-      parent.querySelectorAll("h1, h2, h3, h4, h5, h6")
-    ).filter((h) => !isInsideExtensionUi(h) && !current.contains(h));
-    if (parentHeadings.length > 0 && parent.tagName === "SECTION") {
-      break;
+    if (parent.tagName === "SECTION") {
+      let hasExternalHeading = false;
+      for (const h of parent.querySelectorAll("h1, h2, h3, h4, h5, h6")) {
+        if (!isInsideExtensionUi(h) && !current.contains(h)) {
+          hasExternalHeading = true;
+          break;
+        }
+      }
+      if (hasExternalHeading) {
+        break;
+      }
     }
     current = parent;
   }
@@ -825,13 +899,14 @@ function looksLikeCampaignContainer(el: HTMLElement): boolean {
   if (isInsideExtensionUi(el)) {
     return false;
   }
-  const hasImg = hasVisibleBoxArt(el);
   const text = getCleanText(el);
   if (!text) {
     return false;
   }
-  const hasDate = parseFallbackEndDate(text) !== null;
-  return hasImg || hasDate;
+  if (hasVisibleBoxArt(el)) {
+    return true;
+  }
+  return looksLikeDateString(text) && parseFallbackEndDate(text) !== null;
 }
 
 function buildParsedRow(
@@ -877,31 +952,68 @@ function buildParsedRow(
  */
 export function findCampaignRowElements(root: ParentNode): ParsedCampaignRow[] {
   const scopeRoot = resolveScopeRoot(root);
+  const scopeEl = scopeRoot instanceof Element ? scopeRoot : null;
   const results: ParsedCampaignRow[] = [];
   const seenRowEls = new Set<HTMLElement>();
+  const seenRowAncestors = new Set<Element>();
+
+  const overlapsSeenRow = (el: Element): boolean => {
+    if (seenRowAncestors.has(el)) {
+      return true;
+    }
+    let cur: Element | null = el;
+    while (cur) {
+      if (seenRowEls.has(cur as HTMLElement)) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  };
 
   const addIfUnique = (row: ParsedCampaignRow): void => {
-    if (seenRowEls.has(row.rowEl)) {
+    if (overlapsSeenRow(row.rowEl)) {
       return;
     }
-    for (const existing of seenRowEls) {
-      if (existing.contains(row.rowEl) || row.rowEl.contains(existing)) {
-        return;
-      }
-    }
     seenRowEls.add(row.rowEl);
+    let ancestor: Element | null = row.rowEl.parentElement;
+    while (ancestor) {
+      if (seenRowAncestors.has(ancestor)) {
+        break;
+      }
+      seenRowAncestors.add(ancestor);
+      ancestor = ancestor.parentElement;
+    }
     results.push(row);
   };
 
   // Pass 1: Semantic accordion headers/buttons (`aria-expanded`).
-  const triggers = Array.from(
-    scopeRoot.querySelectorAll<HTMLElement>(
-      "button[aria-expanded], [role='button'][aria-expanded], [aria-expanded]"
-    )
-  ).filter(
-    (el) => !isInsideExtensionUi(el) && !isInsideChromeLayout(el, scopeRoot)
-  );
-  const triggerSet = new Set<Element>(triggers);
+  const triggers: HTMLElement[] = [];
+  for (const el of scopeRoot.querySelectorAll<HTMLElement>(
+    "button[aria-expanded], [role='button'][aria-expanded], [aria-expanded]"
+  )) {
+    if (!isInsideExtensionUi(el) && !isInsideChromeLayout(el, scopeRoot)) {
+      triggers.push(el);
+    }
+  }
+
+  const triggerCountByAncestor = new Map<Element, number>();
+  for (const trigger of triggers) {
+    let cur: Element | null = trigger;
+    while (cur) {
+      if (
+        cur === scopeEl ||
+        cur.tagName === "MAIN" ||
+        cur.tagName === "BODY" ||
+        cur.tagName === "HTML" ||
+        cur.getAttribute("role") === "main"
+      ) {
+        break;
+      }
+      triggerCountByAncestor.set(cur, (triggerCountByAncestor.get(cur) ?? 0) + 1);
+      cur = cur.parentElement;
+    }
+  }
 
   for (const trigger of triggers) {
     if (!looksLikeCampaignContainer(trigger)) {
@@ -911,7 +1023,10 @@ export function findCampaignRowElements(root: ParentNode): ParsedCampaignRow[] {
       }
     }
 
-    const rowEl = findRowContainer(trigger, scopeRoot, triggerSet);
+    const rowEl = findRowContainer(trigger, scopeRoot, triggerCountByAncestor);
+    if (overlapsSeenRow(rowEl)) {
+      continue;
+    }
     const parsed = buildParsedRow(trigger, rowEl);
     if (parsed) {
       addIfUnique(parsed);
@@ -919,17 +1034,15 @@ export function findCampaignRowElements(root: ParentNode): ParsedCampaignRow[] {
   }
 
   // Pass 2: Fallback card heuristic (article / campaign card with heading + box art or date).
-  const cards = Array.from(
-    scopeRoot.querySelectorAll<HTMLElement>("article, [data-test-selector*='campaign'], li")
-  ).filter(
-    (el) => !isInsideExtensionUi(el) && !isInsideChromeLayout(el, scopeRoot)
-  );
-
-  for (const card of cards) {
-    if (Array.from(seenRowEls).some((el) => el.contains(card) || card.contains(el))) {
-      continue;
-    }
-    if (!looksLikeCampaignContainer(card)) {
+  for (const card of scopeRoot.querySelectorAll<HTMLElement>(
+    "article, [data-test-selector*='campaign'], li"
+  )) {
+    if (
+      isInsideExtensionUi(card) ||
+      isInsideChromeLayout(card, scopeRoot) ||
+      overlapsSeenRow(card) ||
+      !looksLikeCampaignContainer(card)
+    ) {
       continue;
     }
     const parsed = buildParsedRow(card, card);
@@ -970,35 +1083,42 @@ function findExistingControls(
   mountTarget: HTMLElement
 ): HTMLElement | null {
   const cached = rowToControlsMap.get(row.rowEl);
-  if (cached && cached.controlsEl.isConnected) {
+  if (
+    cached &&
+    (cached.controlsEl.isConnected || !mountTarget.isConnected) &&
+    mountTarget.contains(cached.controlsEl)
+  ) {
     return cached.controlsEl;
   }
 
-  const allControls = Array.from(
-    mountTarget.querySelectorAll<HTMLElement>(".tdt-row-controls")
-  );
-  if (allControls.length === 0) {
-    return null;
+  for (const el of mountTarget.querySelectorAll<HTMLElement>(".tdt-row-controls")) {
+    const ownerRow = controlsToRowMap.get(el);
+    if (ownerRow) {
+      if (ownerRow === row.rowEl) {
+        return el;
+      }
+      // Never reuse controls bound to a different campaign row.
+      continue;
+    }
+
+    const attr = el.getAttribute("data-tdt-controls-for");
+    if (attr && attr !== row.gameKey) {
+      continue;
+    }
+
+    if (row.rowEl.contains(el)) {
+      return el;
+    }
+    if (
+      row.rowEl.tagName === "BUTTON" &&
+      row.rowEl.parentElement === mountTarget &&
+      row.rowEl.nextElementSibling === el
+    ) {
+      return el;
+    }
   }
 
-  // Prefer an exact owner match when mountTarget is shared across sibling rows.
-  const exact = allControls.find(
-    (el) => el.getAttribute("data-tdt-controls-for") === row.gameKey
-  );
-  if (exact && mountTarget === row.rowEl) {
-    return exact;
-  }
-  if (mountTarget === row.rowEl || allControls.length === 1) {
-    const first = allControls[0];
-    if (
-      !row.rowEl.contains(first) &&
-      first.getAttribute("data-tdt-controls-for") !== row.gameKey
-    ) {
-      return null;
-    }
-    return first;
-  }
-  return exact ?? null;
+  return null;
 }
 
 function createControlsElement(row: ParsedCampaignRow): ControlRefs {
@@ -1105,10 +1225,13 @@ function getOrHydrateRefs(
         ignoreBtn
       };
       rowToControlsMap.set(row.rowEl, refs);
+      controlsToRowMap.set(existingEl, row.rowEl);
       return refs;
     }
 
     // Replace incomplete/corrupted element cleanly.
+    controlsToRowMap.delete(existingEl);
+    rowToControlsMap.delete(row.rowEl);
     existingEl.remove();
   }
 
@@ -1119,6 +1242,7 @@ function getOrHydrateRefs(
     mountTarget.appendChild(refs.controlsEl);
   }
   rowToControlsMap.set(row.rowEl, refs);
+  controlsToRowMap.set(refs.controlsEl, row.rowEl);
   return refs;
 }
 
@@ -1151,49 +1275,59 @@ export function mountRowControls(
     state.preference === "ignored"
   );
 
-  // Update pills in place without innerHTML.
-  refs.pillsEl.replaceChildren();
+  // Update pills in place only when their signature changed.
   const isComplete = Boolean(state.allCollected || state.shouldDim);
   const unclaimedEarned = state.unclaimedEarnedWatchDrops ?? 0;
   const subDropCount = state.ignoredSubDropCount ?? 0;
+  const showInfoEndingSoon =
+    !isComplete &&
+    !state.isEndingSoon &&
+    Boolean(state.isDropStatusUnknown) &&
+    state.msRemaining > 0 &&
+    state.msRemaining <= ENDING_SOON_MS;
+  const endingLabel =
+    !isComplete && (state.isEndingSoon || showInfoEndingSoon)
+      ? `Ends in ${formatTimeRemaining(state.msRemaining)}`
+      : "";
 
-  if (state.isTempRevealed) {
-    refs.pillsEl.appendChild(createPill("Hidden", "tdt-pill-hidden"));
-  }
-  if (isComplete) {
-    if (unclaimedEarned > 0) {
-      refs.pillsEl.appendChild(createPill("Ready to claim", "tdt-pill-claim"));
+  const pillSignature = isComplete
+    ? `${state.isTempRevealed ? "H" : ""}|C|${unclaimedEarned > 0 ? "R" : "D"}`
+    : `${state.isTempRevealed ? "H" : ""}|A|${state.isEndingSoon ? `U:${endingLabel}` : showInfoEndingSoon ? `I:${endingLabel}` : ""}|${state.isDropStatusUnknown ? "U" : ""}|${unclaimedEarned}|${state.totalWatchDrops > 0 ? `${state.collectedWatchDrops}/${state.totalWatchDrops}` : !state.isDropStatusUnknown && subDropCount > 0 ? "S" : ""}`;
+
+  if (refs.pillSignature !== pillSignature) {
+    refs.pillSignature = pillSignature;
+    refs.pillsEl.replaceChildren();
+
+    if (state.isTempRevealed) {
+      refs.pillsEl.appendChild(createPill("Hidden", "tdt-pill-hidden"));
+    }
+    if (isComplete) {
+      if (unclaimedEarned > 0) {
+        refs.pillsEl.appendChild(createPill("Ready to claim", "tdt-pill-claim"));
+      } else {
+        refs.pillsEl.appendChild(createPill("Collected", "tdt-pill-collected"));
+      }
     } else {
-      refs.pillsEl.appendChild(createPill("Collected", "tdt-pill-collected"));
-    }
-  } else {
-    if (state.isEndingSoon) {
-      refs.pillsEl.appendChild(
-        createPill(`Ends in ${formatTimeRemaining(state.msRemaining)}`, "tdt-pill-urgent")
-      );
-    } else if (
-      state.isDropStatusUnknown &&
-      state.msRemaining > 0 &&
-      state.msRemaining <= ENDING_SOON_MS
-    ) {
-      refs.pillsEl.appendChild(
-        createPill(`Ends in ${formatTimeRemaining(state.msRemaining)}`)
-      );
-    }
-    if (state.isDropStatusUnknown) {
-      refs.pillsEl.appendChild(createPill("Drop status unknown"));
-    }
-    if (unclaimedEarned > 0) {
-      refs.pillsEl.appendChild(
-        createPill(`${unclaimedEarned} ready to claim`, "tdt-pill-claim")
-      );
-    }
-    if (state.totalWatchDrops > 0) {
-      refs.pillsEl.appendChild(
-        createPill(`${state.collectedWatchDrops}/${state.totalWatchDrops} drops`)
-      );
-    } else if (!state.isDropStatusUnknown && subDropCount > 0) {
-      refs.pillsEl.appendChild(createPill("Sub-only drops"));
+      if (state.isEndingSoon) {
+        refs.pillsEl.appendChild(createPill(endingLabel, "tdt-pill-urgent"));
+      } else if (showInfoEndingSoon) {
+        refs.pillsEl.appendChild(createPill(endingLabel));
+      }
+      if (state.isDropStatusUnknown) {
+        refs.pillsEl.appendChild(createPill("Drop status unknown"));
+      }
+      if (unclaimedEarned > 0) {
+        refs.pillsEl.appendChild(
+          createPill(`${unclaimedEarned} ready to claim`, "tdt-pill-claim")
+        );
+      }
+      if (state.totalWatchDrops > 0) {
+        refs.pillsEl.appendChild(
+          createPill(`${state.collectedWatchDrops}/${state.totalWatchDrops} drops`)
+        );
+      } else if (!state.isDropStatusUnknown && subDropCount > 0) {
+        refs.pillsEl.appendChild(createPill("Sub-only drops"));
+      }
     }
   }
 

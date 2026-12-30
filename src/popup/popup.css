@@ -197,6 +197,7 @@ body {
   font-size: 11.5px;
   line-height: 1.35;
   border: 1px solid transparent;
+  overflow-wrap: anywhere;
 }
 
 .banner.warning {
@@ -468,6 +469,7 @@ body {
   background: rgba(255, 255, 255, 0.02);
   border: 1px dashed var(--border);
   border-radius: 6px;
+  overflow-wrap: anywhere;
 }
 
 /* Section 2.5 Visual Status Classes */

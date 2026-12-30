@@ -589,3 +589,11 @@ body {
     width: 100%;
   }
 }
+
+@media (prefers-reduced-motion: reduce) {
+  .toggle-row,
+  .text-input,
+  .btn {
+    transition: none;
+  }
+}

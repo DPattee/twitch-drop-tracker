@@ -15,7 +15,14 @@ import {
   matchGamePreference
 } from "../shared/normalize";
 import {
+  DEFAULT_SETTINGS,
+  GAMES_META_KEY,
+  GAMES_SHARD_PREFIX,
+  LEGACY_SETTINGS_KEYS,
+  SETTINGS_KEY,
+  formatStorageErrorMessage,
   getCampaignCache,
+  getCampaignCacheKey,
   getGamePreferences,
   getSettings,
   onStorageChanged
@@ -23,6 +30,7 @@ import {
 import type {
   CampaignCache,
   EvaluatedCampaign,
+  ExtensionSettings,
   GamePreference
 } from "../shared/types";
 
@@ -87,6 +95,21 @@ let tabState: TabState = "not_twitch";
 let isRefreshing = false;
 let isTogglingPageControl = false;
 let transientErrorMessage: string | null = null;
+let lastStorageErrorMessage: string | null = null;
+let lastRenderedCache: CampaignCache | null = null;
+let renderSeq = 0;
+let tabStatusSeq = 0;
+let isCleanedUp = false;
+
+function formatActionError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return formatStorageErrorMessage(err);
+  }
+  if (typeof err === "string" && err.trim().length > 0) {
+    return err.trim();
+  }
+  return fallback;
+}
 
 function setBadge(el: HTMLElement | null, enabled: boolean): void {
   if (!el) {
@@ -188,9 +211,10 @@ function renderBanner(cache: CampaignCache | null): void {
 
   authBanner.className = "banner";
 
-  if (transientErrorMessage) {
+  const activeError = transientErrorMessage ?? lastStorageErrorMessage;
+  if (activeError) {
     authBanner.classList.add("error");
-    authBanner.replaceChildren(document.createTextNode(transientErrorMessage));
+    authBanner.replaceChildren(document.createTextNode(activeError));
     authBanner.hidden = false;
     return;
   }
@@ -226,13 +250,75 @@ function renderBanner(cache: CampaignCache | null): void {
     const message =
       cache.warningMessage?.trim() ||
       "Some campaign drop details could not be loaded.";
-    authBanner.textContent = message;
+    authBanner.replaceChildren(document.createTextNode(message));
     authBanner.hidden = false;
     return;
   }
 
   authBanner.replaceChildren();
   authBanner.hidden = true;
+}
+
+function showTransientError(message: string): void {
+  if (isCleanedUp) {
+    return;
+  }
+  transientErrorMessage = message;
+  renderBanner(lastRenderedCache);
+}
+
+function clearTransientError(): void {
+  if (transientErrorMessage !== null) {
+    transientErrorMessage = null;
+    renderBanner(lastRenderedCache);
+  }
+}
+
+async function sendRuntimeAction(
+  message: {
+    type: "FOCUS_OR_OPEN_CAMPAIGNS";
+    gameKey?: string;
+    campaignId?: string;
+  },
+  fallbackError: string
+): Promise<void> {
+  clearTransientError();
+  try {
+    const response = (await chrome.runtime.sendMessage(message)) as
+      | { ok?: boolean; error?: string }
+      | undefined;
+    if (isCleanedUp) {
+      return;
+    }
+    if (response && response.ok === false) {
+      showTransientError(response.error?.trim() || fallbackError);
+    }
+  } catch (err) {
+    showTransientError(formatActionError(err, fallbackError));
+  }
+}
+
+async function openTabSafe(
+  url: string,
+  fallbackError: string
+): Promise<void> {
+  clearTransientError();
+  try {
+    await chrome.tabs.create({ url });
+  } catch (err) {
+    showTransientError(formatActionError(err, fallbackError));
+  }
+}
+
+async function openOptionsSafe(): Promise<void> {
+  clearTransientError();
+  try {
+    await chrome.runtime.openOptionsPage();
+  } catch (err) {
+    showTransientError(
+      formatActionError(err, "Failed to open extension settings.")
+    );
+  }
 }
 
 function buildWatchUrl(
@@ -359,11 +445,14 @@ export function createCampaignCard(
   }
 
   trigger.addEventListener("click", () => {
-    void chrome.runtime.sendMessage({
-      type: "FOCUS_OR_OPEN_CAMPAIGNS",
-      gameKey: item.campaign.gameKey,
-      campaignId: item.campaign.id
-    });
+    void sendRuntimeAction(
+      {
+        type: "FOCUS_OR_OPEN_CAMPAIGNS",
+        gameKey: item.campaign.gameKey,
+        campaignId: item.campaign.id
+      },
+      "Failed to open Twitch Drops Campaigns."
+    );
   });
 
   const watchBtn = document.createElement("button");
@@ -372,7 +461,10 @@ export function createCampaignCard(
   watchBtn.textContent = "Watch";
   watchBtn.title = `Watch Drops-enabled ${item.campaign.gameName} streams`;
   watchBtn.addEventListener("click", () => {
-    void chrome.tabs.create({ url: buildWatchUrl(item, matchedPref) });
+    void openTabSafe(
+      buildWatchUrl(item, matchedPref),
+      "Failed to open Twitch stream directory."
+    );
   });
 
   const aside = document.createElement("div");
@@ -425,13 +517,14 @@ function getEmptyStateMessage(
 
 function renderCampaigns(
   prefs: Record<string, GamePreference>,
-  cache: CampaignCache | null
+  cache: CampaignCache | null,
+  nowMs: number = Date.now()
 ): void {
   if (!campaignsList || !campaignsEmpty || !activeCountBadge) {
     return;
   }
 
-  const evaluated = evaluateAllCampaigns(cache?.campaigns ?? [], prefs);
+  const evaluated = evaluateAllCampaigns(cache?.campaigns ?? [], prefs, nowMs);
   const activeFollowed = getActiveFollowedCampaigns(evaluated);
 
   activeCountBadge.textContent = String(activeFollowed.length);
@@ -466,10 +559,39 @@ export function refreshRelativeTimestamps(nowMs: number = Date.now()): void {
     if (lastUpdatedEl.textContent !== nextLastUpdated) {
       lastUpdatedEl.textContent = nextLastUpdated;
     }
+
+    const hasAttemptedAttr = lastUpdatedEl.hasAttribute("data-tdt-attempted-at");
+    const hasErrorAttr = lastUpdatedEl.hasAttribute("data-tdt-error-at");
+    if (hasAttemptedAttr || hasErrorAttr) {
+      const tooltipParts: string[] = [];
+      const attemptedAt = hasAttemptedAttr
+        ? Number(lastUpdatedEl.getAttribute("data-tdt-attempted-at"))
+        : 0;
+      const errorAt = hasErrorAttr
+        ? Number(lastUpdatedEl.getAttribute("data-tdt-error-at"))
+        : 0;
+      if (Number.isFinite(attemptedAt) && attemptedAt > 0) {
+        tooltipParts.push(
+          `Last attempt: ${formatRelativeTime(attemptedAt, nowMs)}`
+        );
+      }
+      if (Number.isFinite(errorAt) && errorAt > 0) {
+        tooltipParts.push(`Last error: ${formatRelativeTime(errorAt, nowMs)}`);
+      }
+      const nextTitle = tooltipParts.join(" · ");
+      if (nextTitle.length > 0) {
+        if (lastUpdatedEl.title !== nextTitle) {
+          lastUpdatedEl.title = nextTitle;
+        }
+      } else if (lastUpdatedEl.hasAttribute("title")) {
+        lastUpdatedEl.removeAttribute("title");
+      }
+    }
   }
 
   if (campaignsList) {
-    const timePills = campaignsList.querySelectorAll<HTMLElement>("[data-tdt-end-at]");
+    const timePills =
+      campaignsList.querySelectorAll<HTMLElement>("[data-tdt-end-at]");
     for (const pill of timePills) {
       const endAt = pill.getAttribute("data-tdt-end-at");
       if (!endAt) {
@@ -514,7 +636,9 @@ export function refreshRelativeTimestamps(nowMs: number = Date.now()): void {
         card.classList.add("tdt-glow-expiring");
         endDateEl?.classList.add("is-urgent");
         if (!card.querySelector(".tdt-pill-urgent[data-tdt-end-at]")) {
-          const trigger = card.querySelector<HTMLElement>(".campaign-card-trigger");
+          const trigger = card.querySelector<HTMLElement>(
+            ".campaign-card-trigger"
+          );
           let pillsRow = trigger?.querySelector<HTMLElement>(".campaign-pills");
           if (!pillsRow && trigger) {
             pillsRow = document.createElement("div");
@@ -536,48 +660,128 @@ export function refreshRelativeTimestamps(nowMs: number = Date.now()): void {
 }
 
 async function renderDataState(): Promise<void> {
-  const [settings, prefs, cache] = await Promise.all([
-    getSettings(),
-    getGamePreferences(),
-    getCampaignCache()
-  ]);
+  const seq = ++renderSeq;
+
+  let settings: ExtensionSettings = { ...DEFAULT_SETTINGS };
+  let prefs: Record<string, GamePreference> = {};
+  let cache: CampaignCache | null = null;
+  let storageError: string | null = null;
+
+  try {
+    const [settingsRes, prefsRes, cacheRes] = await Promise.allSettled([
+      getSettings(),
+      getGamePreferences(),
+      getCampaignCache()
+    ]);
+
+    if (isCleanedUp || seq !== renderSeq) {
+      return;
+    }
+
+    const errors: unknown[] = [];
+    if (settingsRes.status === "fulfilled") {
+      settings = settingsRes.value;
+    } else {
+      errors.push(settingsRes.reason);
+    }
+
+    if (prefsRes.status === "fulfilled") {
+      prefs = prefsRes.value;
+    } else {
+      errors.push(prefsRes.reason);
+    }
+
+    if (cacheRes.status === "fulfilled") {
+      cache = cacheRes.value;
+    } else {
+      errors.push(cacheRes.reason);
+    }
+
+    if (errors.length > 0) {
+      storageError = formatActionError(
+        errors[0],
+        "Failed to load saved Twitch Drops data."
+      );
+    }
+  } catch (err) {
+    if (isCleanedUp || seq !== renderSeq) {
+      return;
+    }
+    storageError = formatActionError(
+      err,
+      "Failed to load saved Twitch Drops data."
+    );
+  }
+
+  lastStorageErrorMessage = storageError;
+  lastRenderedCache = cache;
 
   setBadge(filteringBadge, settings.enableFiltering);
   setBadge(notificationsBadge, settings.enableNotifications);
 
+  const nowMs = Date.now();
   if (lastUpdatedEl) {
-    const nowMs = Date.now();
     if (cache && cache.fetchedAt > 0) {
       lastUpdatedEl.setAttribute("data-tdt-fetched-at", String(cache.fetchedAt));
     } else {
       lastUpdatedEl.removeAttribute("data-tdt-fetched-at");
     }
-    const tooltipParts: string[] = [];
+
     if (cache?.lastAttemptedAt && cache.lastAttemptedAt > 0) {
-      tooltipParts.push(
-        `Last attempt: ${formatRelativeTime(cache.lastAttemptedAt, nowMs)}`
+      lastUpdatedEl.setAttribute(
+        "data-tdt-attempted-at",
+        String(cache.lastAttemptedAt)
       );
-    }
-    if (cache?.lastErrorAt && cache.lastErrorAt > 0) {
-      tooltipParts.push(
-        `Last error: ${formatRelativeTime(cache.lastErrorAt, nowMs)}`
-      );
-    }
-    if (tooltipParts.length > 0) {
-      lastUpdatedEl.title = tooltipParts.join(" · ");
     } else {
+      lastUpdatedEl.removeAttribute("data-tdt-attempted-at");
+    }
+
+    if (cache?.lastErrorAt && cache.lastErrorAt > 0) {
+      lastUpdatedEl.setAttribute(
+        "data-tdt-error-at",
+        String(cache.lastErrorAt)
+      );
+    } else {
+      lastUpdatedEl.removeAttribute("data-tdt-error-at");
+    }
+
+    if (
+      !lastUpdatedEl.hasAttribute("data-tdt-attempted-at") &&
+      !lastUpdatedEl.hasAttribute("data-tdt-error-at")
+    ) {
       lastUpdatedEl.removeAttribute("title");
     }
+
     refreshRelativeTimestamps(nowMs);
   }
 
   renderBanner(cache);
-  renderCampaigns(prefs, cache);
+  renderCampaigns(prefs, cache, nowMs);
 }
 
 async function checkActiveTabStatus(): Promise<void> {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const seq = ++tabStatusSeq;
 
+  let tabs: chrome.tabs.Tab[];
+  try {
+    tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch {
+    if (isCleanedUp || seq !== tabStatusSeq) {
+      return;
+    }
+    activeTabId = null;
+    pageStatus = null;
+    tabState = "not_twitch";
+    setStatus("Unable to check active tab", "warning");
+    renderPageControls();
+    return;
+  }
+
+  if (isCleanedUp || seq !== tabStatusSeq) {
+    return;
+  }
+
+  const tab = Array.isArray(tabs) ? tabs[0] : undefined;
   if (!tab?.url?.startsWith(TWITCH_ORIGIN) || tab.id === undefined) {
     activeTabId = null;
     pageStatus = null;
@@ -594,6 +798,10 @@ async function checkActiveTabStatus(): Promise<void> {
       type: "GET_PAGE_STATUS"
     })) as PageStatusResponse | undefined;
 
+    if (isCleanedUp || seq !== tabStatusSeq) {
+      return;
+    }
+
     if (response?.ok && response.isDropsCampaignsPage) {
       pageStatus = response;
       tabState = "campaigns";
@@ -608,6 +816,9 @@ async function checkActiveTabStatus(): Promise<void> {
       setStatus("On Twitch — reload tab to activate", "warning");
     }
   } catch {
+    if (isCleanedUp || seq !== tabStatusSeq) {
+      return;
+    }
     pageStatus = null;
     tabState = "needs_reload";
     setStatus("On Twitch — reload tab to activate", "warning");
@@ -617,7 +828,7 @@ async function checkActiveTabStatus(): Promise<void> {
 }
 
 async function handleRefreshClick(): Promise<void> {
-  if (isRefreshing || !refreshBtn) {
+  if (isRefreshing || !refreshBtn || isCleanedUp) {
     return;
   }
 
@@ -629,18 +840,29 @@ async function handleRefreshClick(): Promise<void> {
   try {
     const response = (await chrome.runtime.sendMessage({
       type: "REFRESH_CAMPAIGNS"
-    })) as RefreshCampaignsResponse | undefined;
+    })) as (RefreshCampaignsResponse | { ok?: false; error?: string }) | undefined;
+
+    if (isCleanedUp) {
+      return;
+    }
 
     if (!response?.ok) {
-      transientErrorMessage = "Failed to refresh Twitch Drops campaigns.";
+      const errorText =
+        response && "error" in response && typeof response.error === "string"
+          ? response.error.trim()
+          : "";
+      transientErrorMessage =
+        errorText || "Failed to refresh Twitch Drops campaigns.";
     }
     await renderDataState();
   } catch (err) {
-    transientErrorMessage =
-      err instanceof Error
-        ? err.message
-        : "Failed to refresh Twitch Drops campaigns.";
-    await renderDataState();
+    if (!isCleanedUp) {
+      transientErrorMessage = formatActionError(
+        err,
+        "Failed to refresh Twitch Drops campaigns."
+      );
+      await renderDataState();
+    }
   } finally {
     isRefreshing = false;
     refreshBtn.disabled = false;
@@ -655,6 +877,7 @@ async function sendTempFilterToggle(
 ): Promise<void> {
   if (
     isTogglingPageControl ||
+    isCleanedUp ||
     tabState !== "campaigns" ||
     activeTabId === null ||
     !pageStatus
@@ -671,22 +894,60 @@ async function sendTempFilterToggle(
       message
     )) as PageStatusResponse | undefined;
 
+    if (isCleanedUp) {
+      return;
+    }
+
     if (response?.ok) {
       pageStatus = response;
       tabState = response.isDropsCampaignsPage ? "campaigns" : "other_twitch";
+      setStatus(
+        response.isDropsCampaignsPage
+          ? "Active on Drops Campaigns"
+          : "Active on twitch.tv",
+        "active"
+      );
     } else {
       pageStatus = null;
       tabState = "needs_reload";
       setStatus("On Twitch — reload tab to activate", "warning");
     }
   } catch {
-    pageStatus = null;
-    tabState = "needs_reload";
-    setStatus("On Twitch — reload tab to activate", "warning");
+    if (!isCleanedUp) {
+      pageStatus = null;
+      tabState = "needs_reload";
+      setStatus("On Twitch — reload tab to activate", "warning");
+    }
   } finally {
     isTogglingPageControl = false;
-    renderPageControls();
+    if (!isCleanedUp) {
+      renderPageControls();
+    }
   }
+}
+
+function isRelevantStorageChange(
+  changes: Record<string, chrome.storage.StorageChange>,
+  areaName: string
+): boolean {
+  if (areaName === "local") {
+    return Object.prototype.hasOwnProperty.call(changes, getCampaignCacheKey());
+  }
+
+  if (areaName === "sync") {
+    for (const key of Object.keys(changes)) {
+      if (
+        key === SETTINGS_KEY ||
+        key === GAMES_META_KEY ||
+        key.startsWith(GAMES_SHARD_PREFIX) ||
+        (LEGACY_SETTINGS_KEYS as readonly string[]).includes(key)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 refreshBtn?.addEventListener("click", () => {
@@ -694,7 +955,7 @@ refreshBtn?.addEventListener("click", () => {
 });
 
 settingsBtn?.addEventListener("click", () => {
-  chrome.runtime.openOptionsPage();
+  void openOptionsSafe();
 });
 
 toggleHiddenBtn?.addEventListener("click", () => {
@@ -718,11 +979,14 @@ toggleFollowedBtn?.addEventListener("click", () => {
 });
 
 openCampaignsBtn?.addEventListener("click", () => {
-  void chrome.runtime.sendMessage({ type: "FOCUS_OR_OPEN_CAMPAIGNS" });
+  void sendRuntimeAction(
+    { type: "FOCUS_OR_OPEN_CAMPAIGNS" },
+    "Failed to open Twitch Drops Campaigns."
+  );
 });
 
-const unsubscribeStorage = onStorageChanged((_changes, areaName) => {
-  if (areaName === "sync" || areaName === "local") {
+const unsubscribeStorage = onStorageChanged((changes, areaName) => {
+  if (!isCleanedUp && isRelevantStorageChange(changes, areaName)) {
     void renderDataState();
   }
 });
@@ -733,6 +997,7 @@ let timestampRefreshTimer: ReturnType<typeof setInterval> | null =
   }, TIMESTAMP_REFRESH_INTERVAL_MS);
 
 function cleanupPopup(): void {
+  isCleanedUp = true;
   unsubscribeStorage();
   if (timestampRefreshTimer !== null) {
     window.clearInterval(timestampRefreshTimer);

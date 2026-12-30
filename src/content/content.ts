@@ -1,6 +1,12 @@
 import { evaluateCampaign, isCampaignActive } from "../shared/campaignEvaluator";
 import type { PageStatusResponse, RuntimeRequest } from "../shared/messages";
-import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
+import {
+  buildPreferenceIndex,
+  matchGamePreference,
+  matchGamePreferenceFromIndex,
+  normalizeGameKey,
+  type PreferenceIndex
+} from "../shared/normalize";
 import {
   formatStorageErrorMessage,
   getCampaignCache,
@@ -11,7 +17,9 @@ import {
   setGamePreference
 } from "../shared/storage";
 import type {
+  CampaignCache,
   CampaignSnapshot,
+  ExtensionSettings,
   GamePreference,
   GamePreferenceStatus
 } from "../shared/types";
@@ -54,6 +62,17 @@ export interface DeepLinkTarget {
   expiresAt: number;
 }
 
+export interface CampaignSnapshotIndex {
+  byGameId: Map<string, CampaignSnapshot[]>;
+  byGameKey: Map<string, CampaignSnapshot[]>;
+}
+
+interface HydratedStorageSnapshot {
+  settings: ExtensionSettings;
+  prefs: Record<string, GamePreference>;
+  cache: CampaignCache | null;
+}
+
 let tempShowHidden = false;
 let tempOnlyFollowed = false;
 let hiddenCount = 0;
@@ -67,6 +86,9 @@ let pendingDeepLink: DeepLinkTarget | null = null;
 let reconcileTimer: number | null = null;
 let inFlightReconcile: Promise<void> | null = null;
 let rerunRequested = false;
+let rerunNeedsFreshStorage = false;
+let hydratedSnapshot: HydratedStorageSnapshot | null = null;
+let storageGeneration = 0;
 let activePulseTimer: number | null = null;
 let activePulseEl: HTMLElement | null = null;
 let toastTimer: number | null = null;
@@ -75,6 +97,11 @@ let urlPollTimer: number | null = null;
 let activeNavigation: NavigationLike | null = null;
 let unsubscribeStorageChanged: (() => void) | null = null;
 let isCleanedUp = false;
+
+function invalidateHydratedSnapshot(): void {
+  hydratedSnapshot = null;
+  storageGeneration += 1;
+}
 
 export function isDropsCampaignsPage(): boolean {
   return window.location.pathname.startsWith("/drops/campaigns");
@@ -218,7 +245,39 @@ function resetPageState(): void {
   nonFollowedCount = 0;
   hasTriggeredInitialRefresh = false;
   pendingDeepLink = null;
+  invalidateHydratedSnapshot();
   dismissErrorToast();
+}
+
+export function buildCampaignSnapshotIndex(
+  campaigns: CampaignSnapshot[]
+): CampaignSnapshotIndex {
+  const byGameId = new Map<string, CampaignSnapshot[]>();
+  const byGameKey = new Map<string, CampaignSnapshot[]>();
+
+  for (let i = 0; i < campaigns.length; i += 1) {
+    const campaign = campaigns[i];
+    if (campaign.gameId) {
+      let byIdList = byGameId.get(campaign.gameId);
+      if (!byIdList) {
+        byIdList = [];
+        byGameId.set(campaign.gameId, byIdList);
+      }
+      byIdList.push(campaign);
+    }
+
+    const snapshotKey = campaign.gameKey || normalizeGameKey(campaign.gameName);
+    if (snapshotKey) {
+      let byKeyList = byGameKey.get(snapshotKey);
+      if (!byKeyList) {
+        byKeyList = [];
+        byGameKey.set(snapshotKey, byKeyList);
+      }
+      byKeyList.push(campaign);
+    }
+  }
+
+  return { byGameId, byGameKey };
 }
 
 export function matchSnapshotForRow(
@@ -226,18 +285,57 @@ export function matchSnapshotForRow(
   pref: GamePreference | undefined,
   campaigns: CampaignSnapshot[],
   usedIds: Set<string>,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  campaignIndex?: CampaignSnapshotIndex
 ): CampaignSnapshot | undefined {
-  const candidates = campaigns.filter((campaign) => {
-    if (usedIds.has(campaign.id)) {
-      return false;
+  let candidates: CampaignSnapshot[];
+
+  if (campaignIndex) {
+    const idList = pref?.twitchGameId
+      ? campaignIndex.byGameId.get(pref.twitchGameId)
+      : undefined;
+    const keyList = campaignIndex.byGameKey.get(row.gameKey);
+    if (!idList && !keyList) {
+      return undefined;
     }
-    if (pref?.twitchGameId && campaign.gameId === pref.twitchGameId) {
-      return true;
+
+    candidates = [];
+    if (idList && keyList && idList !== keyList) {
+      const seen = new Set<string>();
+      for (let i = 0; i < idList.length; i += 1) {
+        const c = idList[i];
+        if (!usedIds.has(c.id)) {
+          seen.add(c.id);
+          candidates.push(c);
+        }
+      }
+      for (let i = 0; i < keyList.length; i += 1) {
+        const c = keyList[i];
+        if (!usedIds.has(c.id) && !seen.has(c.id)) {
+          candidates.push(c);
+        }
+      }
+    } else {
+      const list = idList ?? keyList!;
+      for (let i = 0; i < list.length; i += 1) {
+        const c = list[i];
+        if (!usedIds.has(c.id)) {
+          candidates.push(c);
+        }
+      }
     }
-    const snapshotKey = campaign.gameKey || normalizeGameKey(campaign.gameName);
-    return snapshotKey === row.gameKey;
-  });
+  } else {
+    candidates = campaigns.filter((campaign) => {
+      if (usedIds.has(campaign.id)) {
+        return false;
+      }
+      if (pref?.twitchGameId && campaign.gameId === pref.twitchGameId) {
+        return true;
+      }
+      const snapshotKey = campaign.gameKey || normalizeGameKey(campaign.gameName);
+      return snapshotKey === row.gameKey;
+    });
+  }
 
   if (candidates.length === 0) {
     return undefined;
@@ -312,8 +410,9 @@ async function togglePreference(
       prefs
     );
 
+    let nextPrefs: Record<string, GamePreference>;
     if (existing?.status === targetStatus) {
-      await removeGamePreference(existing.key);
+      nextPrefs = await removeGamePreference(existing.key);
     } else {
       const key = existing?.key ?? row.gameKey;
       const entry: GamePreference = {
@@ -324,9 +423,14 @@ async function togglePreference(
         slug: matched?.gameSlug ?? existing?.slug,
         updatedAt: Date.now()
       };
-      await setGamePreference(entry);
+      nextPrefs = await setGamePreference(entry);
+    }
+
+    if (hydratedSnapshot) {
+      hydratedSnapshot = { ...hydratedSnapshot, prefs: nextPrefs };
     }
   } catch (err) {
+    invalidateHydratedSnapshot();
     showStorageErrorToast(formatStorageErrorMessage(err));
   } finally {
     await reconcilePage();
@@ -457,6 +561,7 @@ export interface RowDisplayStateInput {
   pref?: GamePreference;
   prefs: Record<string, GamePreference>;
   nowMs: number;
+  prefIndex?: PreferenceIndex;
 }
 
 export interface RowDisplayState {
@@ -485,13 +590,13 @@ function parseEndAtMs(endAt: string | undefined, nowMs: number): number | null {
 export function evaluateRowDisplayState(
   input: RowDisplayStateInput
 ): RowDisplayState {
-  const { row, matched, pref, prefs, nowMs } = input;
+  const { row, matched, pref, prefs, nowMs, prefIndex } = input;
   const detailsUnavailable = Boolean(
     matched && (matched as { detailsUnavailable?: boolean }).detailsUnavailable
   );
 
   if (matched && !detailsUnavailable) {
-    const evaluated = evaluateCampaign(matched, prefs, nowMs);
+    const evaluated = evaluateCampaign(matched, prefs, nowMs, prefIndex);
     return {
       preference: evaluated.preference,
       totalWatchDrops: evaluated.totalWatchDrops,
@@ -510,7 +615,12 @@ export function evaluateRowDisplayState(
 
   const resolvedPref =
     pref ??
-    matchGamePreference({ id: matched?.gameId, name: row.gameName }, prefs);
+    (prefIndex
+      ? matchGamePreferenceFromIndex(
+          { id: matched?.gameId, name: row.gameName },
+          prefIndex
+        )
+      : matchGamePreference({ id: matched?.gameId, name: row.gameName }, prefs));
   const preference = resolvedPref?.status ?? "neutral";
   const msRemaining =
     parseEndAtMs(matched?.endAt, nowMs) ??
@@ -533,28 +643,43 @@ export function evaluateRowDisplayState(
   };
 }
 
-async function runReconcileLoop(): Promise<DeepLinkTarget | null> {
+async function runReconcileLoop(
+  initialUseHydratedSnapshot: boolean
+): Promise<DeepLinkTarget | null> {
   let deepLinkToScroll: DeepLinkTarget | null = null;
-  try {
-    do {
-      rerunRequested = false;
+  let allowHydratedSnapshot = initialUseHydratedSnapshot;
+  do {
+    rerunRequested = false;
+    const forceFresh = rerunNeedsFreshStorage;
+    rerunNeedsFreshStorage = false;
+    const canReuseHydrated =
+      allowHydratedSnapshot && !forceFresh && hydratedSnapshot !== null;
+    allowHydratedSnapshot = true;
 
-      if (!isDropsCampaignsPage() || isCleanedUp) {
-        detachObserver();
-        resetPageState();
-        wasOnDropsCampaignsPage = false;
-        continue;
+    if (!isDropsCampaignsPage() || isCleanedUp) {
+      detachObserver();
+      resetPageState();
+      wasOnDropsCampaignsPage = false;
+      continue;
+    }
+
+    if (!wasOnDropsCampaignsPage) {
+      wasOnDropsCampaignsPage = true;
+      const target = extractDeepLinkTarget(window.location.hash);
+      if (target) {
+        queuePendingDeepLink(target);
       }
+    }
 
-      if (!wasOnDropsCampaignsPage) {
-        wasOnDropsCampaignsPage = true;
-        const target = extractDeepLinkTarget(window.location.hash);
-        if (target) {
-          queuePendingDeepLink(target);
-        }
-      }
+    let settings: ExtensionSettings;
+    let prefs: Record<string, GamePreference>;
+    let cache: CampaignCache | null;
 
-      const [settings, prefs, cache] = await Promise.all([
+    if (canReuseHydrated && hydratedSnapshot) {
+      ({ settings, prefs, cache } = hydratedSnapshot);
+    } else {
+      const readGen = storageGeneration;
+      [settings, prefs, cache] = await Promise.all([
         getSettings(),
         getGamePreferences(),
         getCampaignCache()
@@ -567,210 +692,234 @@ async function runReconcileLoop(): Promise<DeepLinkTarget | null> {
         continue;
       }
 
-      // Non-blocking refresh if cache is absent or older than 5 minutes.
-      if (!hasTriggeredInitialRefresh) {
-        hasTriggeredInitialRefresh = true;
-        const isStale =
-          !cache || Date.now() - cache.fetchedAt > INITIAL_REFRESH_STALE_MS;
-        if (isStale) {
-          void chrome.runtime
-            .sendMessage({ type: "REFRESH_CAMPAIGNS" } satisfies RuntimeRequest)
-            .catch(() => {
-              // Ignore if service worker isn't ready yet.
-            });
+      if (storageGeneration === readGen) {
+        hydratedSnapshot = { settings, prefs, cache };
+      }
+    }
+
+    // Non-blocking refresh if cache is absent or older than 5 minutes.
+    if (!hasTriggeredInitialRefresh) {
+      hasTriggeredInitialRefresh = true;
+      const isStale =
+        !cache || Date.now() - cache.fetchedAt > INITIAL_REFRESH_STALE_MS;
+      if (isStale) {
+        void chrome.runtime
+          .sendMessage({ type: "REFRESH_CAMPAIGNS" } satisfies RuntimeRequest)
+          .catch(() => {
+            // Ignore if service worker isn't ready yet.
+          });
+      }
+    }
+
+    const rows = findCampaignRowElements(document);
+    const campaigns = cache?.campaigns ?? [];
+    const prefIndex = buildPreferenceIndex(prefs);
+    const campaignIndex = buildCampaignSnapshotIndex(campaigns);
+    const usedSnapshotIds = new Set<string>();
+    const activeControls = new Set<HTMLElement>();
+    const nowMs = Date.now();
+
+    let nextHiddenCount = 0;
+    let nextVisibleCount = 0;
+    let nextFollowedCount = 0;
+    let nextNonFollowedCount = 0;
+
+    for (const row of rows) {
+      const pref = matchGamePreferenceFromIndex(
+        { name: row.gameName },
+        prefIndex
+      );
+      const matched = matchSnapshotForRow(
+        row,
+        pref,
+        campaigns,
+        usedSnapshotIds,
+        nowMs,
+        campaignIndex
+      );
+
+      row.rowEl.setAttribute("data-tdt-game-key", row.gameKey);
+      if (matched) {
+        row.rowEl.setAttribute("data-tdt-campaign-id", matched.id);
+      } else {
+        row.rowEl.removeAttribute("data-tdt-campaign-id");
+      }
+
+      const {
+        preference,
+        totalWatchDrops,
+        collectedWatchDrops,
+        unclaimedEarnedWatchDrops,
+        ignoredSubDropCount,
+        allCollected,
+        shouldDim,
+        isEndingSoon,
+        isDropStatusUnknown,
+        msRemaining,
+        shouldGlowFollowed,
+        shouldGlowExpiring
+      } = evaluateRowDisplayState({
+        row,
+        matched,
+        pref,
+        prefs,
+        nowMs,
+        prefIndex
+      });
+
+      const visibility = computeRowVisibility({
+        preference,
+        enableFiltering: settings.enableFiltering,
+        tempShowHidden,
+        tempOnlyFollowed
+      });
+
+      if (visibility.isIgnoredHidden) {
+        nextHiddenCount += 1;
+      }
+      if (preference === "followed") {
+        nextFollowedCount += 1;
+      } else {
+        nextNonFollowedCount += 1;
+      }
+      if (!visibility.isHidden) {
+        nextVisibleCount += 1;
+      }
+
+      if (visibility.isHidden) {
+        row.rowEl.classList.add("tdt-hidden-row");
+        row.rowEl.classList.remove(
+          "tdt-temp-revealed",
+          "tdt-dimmed",
+          "tdt-glow-expiring"
+        );
+        row.titleEl.classList.remove("tdt-glow-followed");
+      } else if (visibility.isTempRevealed) {
+        row.rowEl.classList.add("tdt-temp-revealed");
+        row.rowEl.classList.remove(
+          "tdt-hidden-row",
+          "tdt-dimmed",
+          "tdt-glow-expiring"
+        );
+        row.titleEl.classList.remove("tdt-glow-followed");
+      } else {
+        row.rowEl.classList.remove("tdt-hidden-row", "tdt-temp-revealed");
+
+        if (shouldDim) {
+          row.rowEl.classList.add("tdt-dimmed");
+          row.rowEl.classList.remove("tdt-glow-expiring");
+          row.titleEl.classList.remove("tdt-glow-followed");
+        } else {
+          row.rowEl.classList.remove("tdt-dimmed");
+          row.titleEl.classList.toggle("tdt-glow-followed", shouldGlowFollowed);
+          row.rowEl.classList.toggle("tdt-glow-expiring", shouldGlowExpiring);
         }
       }
 
-      const rows = findCampaignRowElements(document);
-      const campaigns = cache?.campaigns ?? [];
-      const usedSnapshotIds = new Set<string>();
-      const activeControls = new Set<HTMLElement>();
-      const nowMs = Date.now();
-
-      let nextHiddenCount = 0;
-      let nextVisibleCount = 0;
-      let nextFollowedCount = 0;
-      let nextNonFollowedCount = 0;
-
-      for (const row of rows) {
-        const pref = matchGamePreference({ name: row.gameName }, prefs);
-        const matched = matchSnapshotForRow(
-          row,
-          pref,
-          campaigns,
-          usedSnapshotIds,
-          nowMs
-        );
-
-        row.rowEl.setAttribute("data-tdt-game-key", row.gameKey);
-        if (matched) {
-          row.rowEl.setAttribute("data-tdt-campaign-id", matched.id);
-        } else {
-          row.rowEl.removeAttribute("data-tdt-campaign-id");
-        }
-
-        const {
+      const controlsEl = mountRowControls(
+        row,
+        {
           preference,
-          totalWatchDrops,
-          collectedWatchDrops,
+          isTempRevealed: visibility.isTempRevealed,
+          shouldDim,
+          allCollected,
           unclaimedEarnedWatchDrops,
           ignoredSubDropCount,
-          allCollected,
-          shouldDim,
           isEndingSoon,
           isDropStatusUnknown,
           msRemaining,
-          shouldGlowFollowed,
-          shouldGlowExpiring
-        } = evaluateRowDisplayState({
-          row,
-          matched,
-          pref,
-          prefs,
-          nowMs
-        });
-
-        const visibility = computeRowVisibility({
-          preference,
-          enableFiltering: settings.enableFiltering,
-          tempShowHidden,
-          tempOnlyFollowed
-        });
-
-        if (visibility.isIgnoredHidden) {
-          nextHiddenCount += 1;
-        }
-        if (preference === "followed") {
-          nextFollowedCount += 1;
-        } else {
-          nextNonFollowedCount += 1;
-        }
-        if (!visibility.isHidden) {
-          nextVisibleCount += 1;
-        }
-
-        if (visibility.isHidden) {
-          row.rowEl.classList.add("tdt-hidden-row");
-          row.rowEl.classList.remove(
-            "tdt-temp-revealed",
-            "tdt-dimmed",
-            "tdt-glow-expiring"
-          );
-          row.titleEl.classList.remove("tdt-glow-followed");
-        } else if (visibility.isTempRevealed) {
-          row.rowEl.classList.add("tdt-temp-revealed");
-          row.rowEl.classList.remove(
-            "tdt-hidden-row",
-            "tdt-dimmed",
-            "tdt-glow-expiring"
-          );
-          row.titleEl.classList.remove("tdt-glow-followed");
-        } else {
-          row.rowEl.classList.remove("tdt-hidden-row", "tdt-temp-revealed");
-
-          if (shouldDim) {
-            row.rowEl.classList.add("tdt-dimmed");
-            row.rowEl.classList.remove("tdt-glow-expiring");
-            row.titleEl.classList.remove("tdt-glow-followed");
-          } else {
-            row.rowEl.classList.remove("tdt-dimmed");
-            row.titleEl.classList.toggle("tdt-glow-followed", shouldGlowFollowed);
-            row.rowEl.classList.toggle("tdt-glow-expiring", shouldGlowExpiring);
-          }
-        }
-
-        const controlsEl = mountRowControls(
-          row,
-          {
-            preference,
-            isTempRevealed: visibility.isTempRevealed,
-            shouldDim,
-            allCollected,
-            unclaimedEarnedWatchDrops,
-            ignoredSubDropCount,
-            isEndingSoon,
-            isDropStatusUnknown,
-            msRemaining,
-            totalWatchDrops,
-            collectedWatchDrops,
-            gameName: row.gameName
+          totalWatchDrops,
+          collectedWatchDrops,
+          gameName: row.gameName
+        },
+        {
+          onToggleFollow: () => {
+            void togglePreference(row, "followed", matched);
           },
-          {
-            onToggleFollow: () => {
-              void togglePreference(row, "followed", matched);
-            },
-            onToggleIgnore: () => {
-              void togglePreference(row, "ignored", matched);
-            }
+          onToggleIgnore: () => {
+            void togglePreference(row, "ignored", matched);
           }
+        }
+      );
+      activeControls.add(controlsEl);
+      if (!row.rowEl.contains(controlsEl)) {
+        controlsEl.classList.toggle("tdt-hidden-row", visibility.isHidden);
+        controlsEl.classList.toggle(
+          "tdt-temp-revealed",
+          visibility.isTempRevealed
         );
-        activeControls.add(controlsEl);
-        if (!row.rowEl.contains(controlsEl)) {
-          controlsEl.classList.toggle("tdt-hidden-row", visibility.isHidden);
-          controlsEl.classList.toggle(
-            "tdt-temp-revealed",
-            visibility.isTempRevealed
-          );
-          controlsEl.classList.toggle(
-            "tdt-dimmed",
-            !visibility.isHidden && !visibility.isTempRevealed && shouldDim
-          );
-        } else {
-          controlsEl.classList.remove(
-            "tdt-hidden-row",
-            "tdt-temp-revealed",
-            "tdt-dimmed"
-          );
-        }
+        controlsEl.classList.toggle(
+          "tdt-dimmed",
+          !visibility.isHidden && !visibility.isTempRevealed && shouldDim
+        );
+      } else {
+        controlsEl.classList.remove(
+          "tdt-hidden-row",
+          "tdt-temp-revealed",
+          "tdt-dimmed"
+        );
       }
+    }
 
-      pruneOrphanedControls(activeControls, document);
+    pruneOrphanedControls(activeControls, document);
 
-      hiddenCount = nextHiddenCount;
-      visibleCount = nextVisibleCount;
-      followedCount = nextFollowedCount;
-      nonFollowedCount = nextNonFollowedCount;
+    hiddenCount = nextHiddenCount;
+    visibleCount = nextVisibleCount;
+    followedCount = nextFollowedCount;
+    nonFollowedCount = nextNonFollowedCount;
 
-      if (pendingDeepLink) {
-        if (Date.now() > pendingDeepLink.expiresAt) {
+    if (pendingDeepLink) {
+      if (Date.now() > pendingDeepLink.expiresAt) {
+        pendingDeepLink = null;
+      } else if (rows.length > 0) {
+        const found = findRowElementForScroll(
+          pendingDeepLink.gameKey,
+          pendingDeepLink.campaignId
+        );
+        if (found) {
+          deepLinkToScroll = pendingDeepLink;
           pendingDeepLink = null;
-        } else if (rows.length > 0) {
-          const found = findRowElementForScroll(
-            pendingDeepLink.gameKey,
-            pendingDeepLink.campaignId
-          );
-          if (found) {
-            deepLinkToScroll = pendingDeepLink;
-            pendingDeepLink = null;
-          }
         }
       }
-    } while (rerunRequested);
-  } finally {
-    inFlightReconcile = null;
-  }
+    }
+  } while (rerunRequested);
+
   return deepLinkToScroll;
 }
 
-export async function reconcilePage(): Promise<void> {
+async function executeReconcile(useHydratedSnapshot: boolean): Promise<void> {
   if (isCleanedUp) {
     return;
   }
   if (inFlightReconcile) {
     rerunRequested = true;
+    if (!useHydratedSnapshot) {
+      rerunNeedsFreshStorage = true;
+      invalidateHydratedSnapshot();
+    }
     return inFlightReconcile;
   }
 
   const result: { target: DeepLinkTarget | null } = { target: null };
   const runPromise = (async () => {
-    result.target = await runReconcileLoop();
+    result.target = await runReconcileLoop(useHydratedSnapshot);
   })();
   inFlightReconcile = runPromise;
-  await runPromise;
+  try {
+    await runPromise;
+  } finally {
+    if (inFlightReconcile === runPromise) {
+      inFlightReconcile = null;
+    }
+  }
 
   if (result.target && !isCleanedUp && isDropsCampaignsPage()) {
     await scrollToGame(result.target.gameKey, result.target.campaignId);
   }
+}
+
+export async function reconcilePage(): Promise<void> {
+  return executeReconcile(false);
 }
 
 function scheduleReconcile(): void {
@@ -782,7 +931,7 @@ function scheduleReconcile(): void {
   }
   reconcileTimer = window.setTimeout(() => {
     reconcileTimer = null;
-    void reconcilePage();
+    void executeReconcile(true);
   }, RECONCILE_DEBOUNCE_MS);
 }
 
@@ -839,6 +988,7 @@ export function detachObserver(): void {
     activePulseEl = null;
   }
   rerunRequested = false;
+  rerunNeedsFreshStorage = false;
 }
 
 function isNodeInsideExtensionUi(node: Node): boolean {
@@ -855,18 +1005,22 @@ function isExtensionOnlyMutation(mutations: MutationRecord[]): boolean {
       continue;
     }
 
-    const touchedNodes = [
-      ...Array.from(mutation.addedNodes),
-      ...Array.from(mutation.removedNodes)
-    ];
-    if (
-      touchedNodes.length > 0 &&
-      touchedNodes.every((node) => isNodeInsideExtensionUi(node))
-    ) {
-      continue;
+    const addedCount = mutation.addedNodes.length;
+    const removedCount = mutation.removedNodes.length;
+    if (addedCount === 0 && removedCount === 0) {
+      return false;
     }
 
-    return false;
+    for (let i = 0; i < addedCount; i += 1) {
+      if (!isNodeInsideExtensionUi(mutation.addedNodes[i])) {
+        return false;
+      }
+    }
+    for (let i = 0; i < removedCount; i += 1) {
+      if (!isNodeInsideExtensionUi(mutation.removedNodes[i])) {
+        return false;
+      }
+    }
   }
   return true;
 }
@@ -968,7 +1122,11 @@ function handleRuntimeMessage(
       return true;
     }
     case "CAMPAIGN_DATA_UPDATED": {
+      invalidateHydratedSnapshot();
       if (isDropsCampaignsPage()) {
+        if (inFlightReconcile) {
+          rerunNeedsFreshStorage = true;
+        }
         scheduleReconcile();
       }
       sendResponse({ ok: true });
@@ -985,8 +1143,12 @@ unsubscribeStorageChanged = onStorageChanged((_changes, areaName) => {
   if (areaName !== "sync" && areaName !== "local") {
     return;
   }
+  invalidateHydratedSnapshot();
   if (!isDropsCampaignsPage()) {
     return;
+  }
+  if (inFlightReconcile) {
+    rerunNeedsFreshStorage = true;
   }
   scheduleReconcile();
 });
