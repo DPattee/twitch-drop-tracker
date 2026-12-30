@@ -53,6 +53,156 @@ let latestInvalidation: { generation: number; cache: CampaignCache } | null =
   null;
 const knownShards = new Map<string, GamePreference[]>();
 
+const SELF_WRITE_TOKEN_TTL_MS = 10_000;
+const MAX_PENDING_SELF_WRITE_TOKENS = 16;
+
+interface SelfCacheWriteToken {
+  key: string;
+  authState: CampaignCache["authState"];
+  fetchedAt: number;
+  lastAttemptedAt?: number;
+  lastErrorAt?: number;
+  campaignCount: number;
+  firstId?: string;
+  lastId?: string;
+  createdAt: number;
+}
+
+interface SelfBackfillWriteToken {
+  ts: number;
+  patchedKeys: Set<string>;
+  createdAt: number;
+}
+
+const pendingSelfCacheWrites: SelfCacheWriteToken[] = [];
+const pendingSelfBackfillTokens: SelfBackfillWriteToken[] = [];
+let lastBackfillTs = 0;
+
+function pruneExpiredTokens<T extends { createdAt: number }>(
+  tokens: T[],
+  nowMs: number
+): void {
+  for (let i = tokens.length - 1; i >= 0; i -= 1) {
+    if (nowMs - tokens[i].createdAt > SELF_WRITE_TOKEN_TTL_MS) {
+      tokens.splice(i, 1);
+    }
+  }
+  while (tokens.length > MAX_PENDING_SELF_WRITE_TOKENS) {
+    tokens.shift();
+  }
+}
+
+async function saveCampaignCacheFromBackground(
+  cache: CampaignCache
+): Promise<void> {
+  const nowMs = Date.now();
+  pruneExpiredTokens(pendingSelfCacheWrites, nowMs);
+  const token: SelfCacheWriteToken = {
+    key: getCampaignCacheKey(),
+    authState: cache.authState,
+    fetchedAt: cache.fetchedAt,
+    lastAttemptedAt: cache.lastAttemptedAt,
+    lastErrorAt: cache.lastErrorAt,
+    campaignCount: cache.campaigns.length,
+    firstId: cache.campaigns[0]?.id,
+    lastId: cache.campaigns[cache.campaigns.length - 1]?.id,
+    createdAt: nowMs
+  };
+  pendingSelfCacheWrites.push(token);
+  try {
+    await saveCampaignCache(cache);
+  } catch (err) {
+    const idx = pendingSelfCacheWrites.indexOf(token);
+    if (idx !== -1) {
+      pendingSelfCacheWrites.splice(idx, 1);
+    }
+    throw err;
+  }
+}
+
+function consumeMatchingSelfCacheWrite(
+  key: string,
+  newValue: unknown
+): boolean {
+  if (!newValue || typeof newValue !== "object") {
+    return false;
+  }
+  const candidate = newValue as Partial<CampaignCache>;
+  const campaigns = Array.isArray(candidate.campaigns)
+    ? candidate.campaigns
+    : null;
+  if (!campaigns) {
+    return false;
+  }
+
+  const nowMs = Date.now();
+  pruneExpiredTokens(pendingSelfCacheWrites, nowMs);
+
+  const matchIdx = pendingSelfCacheWrites.findIndex(
+    (token) =>
+      token.key === key &&
+      token.authState === candidate.authState &&
+      token.fetchedAt === candidate.fetchedAt &&
+      token.lastAttemptedAt === candidate.lastAttemptedAt &&
+      token.lastErrorAt === candidate.lastErrorAt &&
+      token.campaignCount === campaigns.length &&
+      token.firstId === campaigns[0]?.id &&
+      token.lastId === campaigns[campaigns.length - 1]?.id
+  );
+  if (matchIdx === -1) {
+    return false;
+  }
+  pendingSelfCacheWrites.splice(matchIdx, 1);
+  return true;
+}
+
+function consumeMatchingSelfBackfill(
+  newUnion: Record<string, GamePreference>
+): boolean {
+  if (pendingSelfBackfillTokens.length === 0) {
+    return false;
+  }
+  const nowMs = Date.now();
+  pruneExpiredTokens(pendingSelfBackfillTokens, nowMs);
+  if (pendingSelfBackfillTokens.length === 0) {
+    return false;
+  }
+
+  const entries = Object.values(newUnion);
+  if (entries.length === 0) {
+    return false;
+  }
+
+  const matchIdx = pendingSelfBackfillTokens.findIndex((token) =>
+    entries.some(
+      (entry) =>
+        entry.updatedAt === token.ts && token.patchedKeys.has(entry.key)
+    )
+  );
+  if (matchIdx === -1) {
+    return false;
+  }
+  pendingSelfBackfillTokens.splice(matchIdx, 1);
+  return true;
+}
+
+function isEmptyTailShardRemovalOnly(
+  changes: Record<string, chrome.storage.StorageChange>,
+  changedShardKeys: string[]
+): boolean {
+  if (GAMES_META_KEY in changes || changedShardKeys.length === 0) {
+    return false;
+  }
+  return changedShardKeys.every((shardKey) => {
+    const change = changes[shardKey];
+    return (
+      Array.isArray(change?.oldValue) &&
+      change.oldValue.length === 0 &&
+      change.newValue === undefined
+    );
+  });
+}
+
 export async function configureAlarm(scanIntervalMinutes: number): Promise<void> {
   if (!Number.isFinite(scanIntervalMinutes) || scanIntervalMinutes <= 0) {
     await chrome.alarms.clear(SCAN_ALARM_NAME);
@@ -86,7 +236,7 @@ export function computeNextBadgeTransitionMs(
   };
 
   for (const campaign of campaigns) {
-    if (campaign.status !== "ACTIVE") {
+    if (!isCampaignActive(campaign, nowMs)) {
       continue;
     }
 
@@ -231,7 +381,38 @@ async function backfillGameMetadata(
     return prefs;
   }
 
-  return patchExistingGamePreferences(Array.from(pendingPatches.values()));
+  const nowMs = Date.now();
+  const backfillTs = nowMs > lastBackfillTs ? nowMs : lastBackfillTs + 1;
+  lastBackfillTs = backfillTs;
+
+  const patchesToApply = Array.from(pendingPatches.values()).map((patch) => ({
+    ...patch,
+    updatedAt: backfillTs
+  }));
+
+  const patchedKeys = new Set<string>();
+  for (const [matchedKey, patch] of pendingPatches.entries()) {
+    patchedKeys.add(matchedKey);
+    patchedKeys.add(patch.key);
+  }
+
+  pruneExpiredTokens(pendingSelfBackfillTokens, nowMs);
+  const backfillToken: SelfBackfillWriteToken = {
+    ts: backfillTs,
+    patchedKeys,
+    createdAt: nowMs
+  };
+  pendingSelfBackfillTokens.push(backfillToken);
+
+  try {
+    return await patchExistingGamePreferences(patchesToApply);
+  } catch (err) {
+    const idx = pendingSelfBackfillTokens.indexOf(backfillToken);
+    if (idx !== -1) {
+      pendingSelfBackfillTokens.splice(idx, 1);
+    }
+    throw err;
+  }
 }
 
 async function notifyNewActiveCampaigns(
@@ -402,7 +583,7 @@ export async function focusOrOpenCampaigns(
 
 async function restoreSupersededCache(fallback: CampaignCache): Promise<CampaignCache> {
   if (latestInvalidation && latestInvalidation.generation === scanGeneration) {
-    await saveCampaignCache(latestInvalidation.cache);
+    await saveCampaignCacheFromBackground(latestInvalidation.cache);
     await updateBadgeFromState(latestInvalidation.cache.campaigns);
     return latestInvalidation.cache;
   }
@@ -441,7 +622,7 @@ async function executeCampaignScan(_trigger: "manual" | "alarm"): Promise<Campai
     if (generation !== scanGeneration) {
       return (await getCampaignCache()) ?? cache;
     }
-    await saveCampaignCache(cache);
+    await saveCampaignCacheFromBackground(cache);
     if (generation !== scanGeneration) {
       return restoreSupersededCache(cache);
     }
@@ -474,7 +655,7 @@ async function executeCampaignScan(_trigger: "manual" | "alarm"): Promise<Campai
     if (generation !== scanGeneration) {
       return (await getCampaignCache()) ?? cache;
     }
-    await saveCampaignCache(cache);
+    await saveCampaignCacheFromBackground(cache);
     if (generation !== scanGeneration) {
       return restoreSupersededCache(cache);
     }
@@ -519,7 +700,7 @@ async function executeCampaignScan(_trigger: "manual" | "alarm"): Promise<Campai
       if (generation !== scanGeneration) {
         return (await getCampaignCache()) ?? cache;
       }
-      await saveCampaignCache(cache);
+      await saveCampaignCacheFromBackground(cache);
       if (generation !== scanGeneration) {
         return restoreSupersededCache(cache);
       }
@@ -549,7 +730,7 @@ async function executeCampaignScan(_trigger: "manual" | "alarm"): Promise<Campai
     if (generation !== scanGeneration) {
       return previous ?? cache;
     }
-    await saveCampaignCache(cache);
+    await saveCampaignCacheFromBackground(cache);
     if (generation !== scanGeneration) {
       return restoreSupersededCache(cache);
     }
@@ -658,7 +839,7 @@ export async function handleAuthCookieChanged(
       campaigns: []
     };
     latestInvalidation = { generation: myGeneration, cache: loggedOutCache };
-    await saveCampaignCache(loggedOutCache);
+    await saveCampaignCacheFromBackground(loggedOutCache);
     if (myGeneration !== scanGeneration) {
       return;
     }
@@ -678,7 +859,7 @@ export async function handleAuthCookieChanged(
     campaigns: []
   };
   latestInvalidation = { generation: myGeneration, cache: invalidatedCache };
-  await saveCampaignCache(invalidatedCache);
+  await saveCampaignCacheFromBackground(invalidatedCache);
   if (myGeneration !== scanGeneration) {
     return;
   }
@@ -697,27 +878,27 @@ export async function handleAuthCookieChanged(
 }
 
 chrome.runtime.onInstalled.addListener(() => {
-  void initializeServiceWorker();
+  void initializeServiceWorker().catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(() => {
-  void initializeServiceWorker();
+  void initializeServiceWorker().catch(() => {});
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === SCAN_ALARM_NAME) {
-    void runCampaignScan("alarm");
+    void runCampaignScan("alarm").catch(() => {});
   } else if (alarm.name === BADGE_REFRESH_ALARM_NAME) {
-    void updateBadgeFromState();
+    void updateBadgeFromState().catch(() => {});
   }
 });
 
 chrome.notifications.onClicked.addListener((notificationId) => {
-  void handleNotificationClick(notificationId);
+  void handleNotificationClick(notificationId).catch(() => {});
 });
 
 chrome.cookies.onChanged.addListener((changeInfo) => {
-  void handleAuthCookieChanged(changeInfo);
+  void handleAuthCookieChanged(changeInfo).catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener(
@@ -850,7 +1031,11 @@ async function seedNewlyFollowedGames(
   if (missingShardKeys.length > 0) {
     const extraShards = await chrome.storage.sync.get(missingShardKeys);
     for (const shardKey of missingShardKeys) {
-      addEntriesToUnion(oldUnion, extraShards[shardKey]);
+      const shardValue = extraShards[shardKey];
+      addEntriesToUnion(oldUnion, shardValue);
+      if (!knownShards.has(shardKey) && Array.isArray(shardValue)) {
+        knownShards.set(shardKey, shardValue as GamePreference[]);
+      }
     }
     newlyFollowed = findNewlyFollowedPrefs(oldUnion, newUnion);
     if (Object.keys(newlyFollowed).length === 0) {
@@ -888,7 +1073,8 @@ async function seedNewlyFollowedGames(
 
 onStorageChanged((changes, areaName) => {
   if (areaName === "sync") {
-    if (SETTINGS_KEY in changes) {
+    const hasSettingsChange = SETTINGS_KEY in changes;
+    if (hasSettingsChange) {
       const settingsChange = changes[SETTINGS_KEY];
       const oldSettings = settingsChange.oldValue as
         | Partial<ExtensionSettings>
@@ -897,15 +1083,15 @@ onStorageChanged((changes, areaName) => {
         | Partial<ExtensionSettings>
         | undefined;
 
-      void getSettings().then((settings) =>
-        configureAlarm(settings.scanIntervalMinutes)
-      );
+      void getSettings()
+        .then((settings) => configureAlarm(settings.scanIntervalMinutes))
+        .catch(() => {});
 
       if (
         oldSettings?.enableNotifications !== true &&
         newSettings?.enableNotifications === true
       ) {
-        void seedActiveCachedCampaigns();
+        void seedActiveCachedCampaigns().catch(() => {});
       }
     }
 
@@ -914,6 +1100,7 @@ onStorageChanged((changes, areaName) => {
     );
     const prefsChanged =
       GAMES_META_KEY in changes || changedShardKeys.length > 0;
+    let suppressedSelfBackfill = false;
 
     if (changedShardKeys.length > 0) {
       const oldUnion = collectShardUnion(changes, changedShardKeys, "oldValue");
@@ -958,17 +1145,28 @@ onStorageChanged((changes, areaName) => {
         }
       }
 
-      void seedNewlyFollowedGames(oldUnion, newUnion, missingShardKeys);
+      if (!hasSettingsChange) {
+        suppressedSelfBackfill =
+          consumeMatchingSelfBackfill(newUnion) ||
+          isEmptyTailShardRemovalOnly(changes, changedShardKeys);
+      }
+
+      void seedNewlyFollowedGames(oldUnion, newUnion, missingShardKeys).catch(
+        () => {}
+      );
     }
-    if (prefsChanged) {
-      void updateBadgeFromState();
+    if (prefsChanged && !suppressedSelfBackfill) {
+      void updateBadgeFromState().catch(() => {});
     }
     return;
   }
 
   if (areaName === "local") {
-    if (getCampaignCacheKey() in changes) {
-      void updateBadgeFromState();
+    const cacheKey = getCampaignCacheKey();
+    if (cacheKey in changes) {
+      if (!consumeMatchingSelfCacheWrite(cacheKey, changes[cacheKey]?.newValue)) {
+        void updateBadgeFromState().catch(() => {});
+      }
     }
     if (getNotifiedCampaignsKey() in changes) {
       // Explicitly tracked via partitioned key; no badge update needed.
