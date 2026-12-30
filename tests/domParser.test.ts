@@ -531,4 +531,88 @@ describe("mountRowControls", () => {
     expect(c3.isConnected).toBe(false);
     expect(document.querySelectorAll(".tdt-row-controls")).toHaveLength(1);
   });
+
+  it("renders Ready to claim, N ready to claim, and Sub-only drops pills consistently with popup", () => {
+    document.body.innerHTML = `
+      <main>
+        <div class="row">
+          <button aria-expanded="false">
+            <img src="box.jpg" alt="Rust" />
+            <h3>Rust</h3>
+            <span>Dec 21 - Dec 28, 2026</span>
+          </button>
+        </div>
+      </main>
+    `;
+
+    const [row] = findCampaignRowElements(document);
+
+    // 100% earned, unclaimed -> Ready to claim (.tdt-pill-claim)
+    const controlsEl = mountRowControls(
+      row,
+      {
+        preference: "followed",
+        isTempRevealed: false,
+        shouldDim: false,
+        allCollected: true,
+        unclaimedEarnedWatchDrops: 2,
+        isEndingSoon: false,
+        msRemaining: 0,
+        totalWatchDrops: 2,
+        collectedWatchDrops: 2,
+        gameName: "Rust"
+      },
+      { onToggleFollow: vi.fn(), onToggleIgnore: vi.fn() }
+    );
+    expect(
+      Array.from(controlsEl.querySelectorAll(".tdt-pill")).map((el) => ({
+        text: el.textContent,
+        claim: el.classList.contains("tdt-pill-claim")
+      }))
+    ).toEqual([{ text: "Ready to claim", claim: true }]);
+
+    // Partial earned, unclaimed -> N ready to claim + collected/total
+    mountRowControls(
+      row,
+      {
+        preference: "followed",
+        isTempRevealed: false,
+        shouldDim: false,
+        allCollected: false,
+        unclaimedEarnedWatchDrops: 1,
+        isEndingSoon: false,
+        msRemaining: 0,
+        totalWatchDrops: 3,
+        collectedWatchDrops: 1,
+        gameName: "Rust"
+      },
+      { onToggleFollow: vi.fn(), onToggleIgnore: vi.fn() }
+    );
+    expect(
+      Array.from(controlsEl.querySelectorAll(".tdt-pill")).map((el) => el.textContent)
+    ).toEqual(["1 ready to claim", "1/3 drops"]);
+
+    // Sub-only drops
+    mountRowControls(
+      row,
+      {
+        preference: "followed",
+        isTempRevealed: false,
+        shouldDim: false,
+        allCollected: false,
+        unclaimedEarnedWatchDrops: 0,
+        ignoredSubDropCount: 2,
+        isEndingSoon: false,
+        isDropStatusUnknown: false,
+        msRemaining: 0,
+        totalWatchDrops: 0,
+        collectedWatchDrops: 0,
+        gameName: "Rust"
+      },
+      { onToggleFollow: vi.fn(), onToggleIgnore: vi.fn() }
+    );
+    expect(
+      Array.from(controlsEl.querySelectorAll(".tdt-pill")).map((el) => el.textContent)
+    ).toEqual(["Sub-only drops"]);
+  });
 });

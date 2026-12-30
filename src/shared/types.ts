@@ -67,7 +67,7 @@ export interface EvaluatedCampaign {
   shouldGlowFollowed: boolean;
   /** !shouldDim && isEndingSoon. */
   shouldGlowExpiring: boolean;
-  /** allCollected && totalWatchDrops > 0. */
+  /** allCollected && totalWatchDrops > 0 && unclaimedEarnedWatchDrops === 0. */
   shouldDim: boolean;
 }
 

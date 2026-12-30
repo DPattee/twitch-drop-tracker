@@ -83,7 +83,7 @@ describe("evaluateCampaign", () => {
     expect(result.unclaimedEarnedWatchDrops).toBe(2);
     expect(result.allCollected).toBe(true);
     expect(result.hasUncollected).toBe(false);
-    expect(result.shouldDim).toBe(true);
+    expect(result.shouldDim).toBe(false);
     expect(result.shouldGlowFollowed).toBe(false);
     expect(result.shouldGlowExpiring).toBe(false);
   });
@@ -136,6 +136,27 @@ describe("evaluateCampaign", () => {
     expect(allClaimed.claimedWatchDrops).toBe(2);
     expect(allClaimed.unclaimedEarnedWatchDrops).toBe(0);
     expect(allClaimed.shouldDim).toBe(true);
+  });
+
+  it("keeps detailsUnavailable campaigns neutral without glows or dimming", () => {
+    const result = evaluateCampaign(
+      {
+        ...campaign({
+          endAt: new Date(NOW + 2 * 3600_000).toISOString(),
+          watchDrops: [drop({ isClaimed: false })]
+        }),
+        detailsUnavailable: true
+      },
+      prefs,
+      NOW
+    );
+
+    expect(result.hasUncollected).toBe(false);
+    expect(result.allCollected).toBe(false);
+    expect(result.isEndingSoon).toBe(false);
+    expect(result.shouldDim).toBe(false);
+    expect(result.shouldGlowFollowed).toBe(false);
+    expect(result.shouldGlowExpiring).toBe(false);
   });
 
   it("suppresses both glows when all watch drops are collected even if ending soon", () => {

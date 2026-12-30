@@ -1,4 +1,5 @@
 import {
+  ENDING_SOON_MS,
   evaluateAllCampaigns,
   getActiveFollowedCampaigns
 } from "../shared/campaignEvaluator";
@@ -264,10 +265,12 @@ export function createCampaignCard(
   const card = document.createElement("div");
   card.className = "campaign-card";
 
-  if (item.shouldGlowExpiring) {
+  const detailsUnavailable = Boolean(item.campaign.detailsUnavailable);
+
+  if (!detailsUnavailable && item.shouldGlowExpiring) {
     card.classList.add("tdt-glow-expiring");
   }
-  if (item.shouldDim) {
+  if (!detailsUnavailable && item.shouldDim) {
     card.classList.add("tdt-dimmed");
   }
 
@@ -277,7 +280,7 @@ export function createCampaignCard(
 
   const gameTitle = document.createElement("div");
   gameTitle.className = "campaign-game";
-  if (item.shouldGlowFollowed) {
+  if (!detailsUnavailable && item.shouldGlowFollowed) {
     gameTitle.classList.add("tdt-glow-followed");
   }
   gameTitle.textContent = item.campaign.gameName;
@@ -297,7 +300,16 @@ export function createCampaignCard(
   const pillsRow = document.createElement("div");
   pillsRow.className = "campaign-pills";
 
-  if (item.shouldDim) {
+  if (detailsUnavailable) {
+    if (item.msRemaining > 0 && item.msRemaining <= ENDING_SOON_MS) {
+      const endsPill = createPill(
+        `Ends in ${formatTimeRemaining(item.msRemaining)}`
+      );
+      endsPill.setAttribute("data-tdt-end-at", item.campaign.endAt);
+      pillsRow.appendChild(endsPill);
+    }
+    pillsRow.appendChild(createPill("Drop status unknown"));
+  } else if (item.allCollected) {
     if (item.unclaimedEarnedWatchDrops > 0) {
       pillsRow.appendChild(createPill("Ready to claim", "tdt-pill-claim"));
     } else {
@@ -360,7 +372,11 @@ export function createCampaignCard(
   if (endDate) {
     const endDateEl = document.createElement("span");
     endDateEl.className = "campaign-end-date";
-    if (!item.shouldDim && (item.shouldGlowExpiring || item.isEndingSoon)) {
+    if (
+      !detailsUnavailable &&
+      !item.allCollected &&
+      (item.shouldGlowExpiring || item.isEndingSoon)
+    ) {
       endDateEl.classList.add("is-urgent");
     }
     endDateEl.textContent = `Ends ${endDate}`;

@@ -2213,4 +2213,66 @@ describe("content script sibling controls & orphan pruning", () => {
     );
     expect(matched?.id).toBe("live-active");
   });
+
+  it("renders Ready to claim without dimming on /drops/campaigns when all drops are earned but unclaimed", async () => {
+    const now = Date.now();
+    const { chromeMock } = createSiblingChromeMock({
+      settings: {
+        enableFiltering: false,
+        enableNotifications: false,
+        scanIntervalMinutes: 30
+      },
+      prefs: [
+        {
+          key: "valorant",
+          displayName: "VALORANT",
+          status: "followed",
+          twitchGameId: "g-val",
+          updatedAt: now
+        }
+      ],
+      cache: {
+        fetchedAt: now,
+        source: "gql",
+        authState: "authenticated",
+        campaigns: [
+          {
+            id: "camp-ready",
+            name: "Ready Campaign",
+            status: "ACTIVE",
+            gameId: "g-val",
+            gameKey: "valorant",
+            gameName: "VALORANT",
+            startAt: new Date(now - 3600_000).toISOString(),
+            endAt: new Date(now + 24 * 3600_000).toISOString(),
+            watchDrops: [
+              {
+                id: "d1",
+                name: "Reward",
+                requiredMinutesWatched: 60,
+                currentMinutesWatched: 60,
+                isClaimed: false,
+                isCollected: true
+              }
+            ],
+            ignoredSubDropCount: 0
+          }
+        ]
+      }
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    loadedSiblingContent = await import("../src/content/content");
+    await loadedSiblingContent.reconcilePage();
+
+    const btnVal = document.getElementById("btn-valorant")!;
+    const valControls = document.querySelector<HTMLElement>(
+      '.tdt-row-controls[data-tdt-controls-for="valorant"]'
+    )!;
+    expect(btnVal.classList.contains("tdt-dimmed")).toBe(false);
+    expect(valControls.classList.contains("tdt-dimmed")).toBe(false);
+    expect(valControls.querySelector(".tdt-pill-claim")?.textContent).toBe(
+      "Ready to claim"
+    );
+  });
 });

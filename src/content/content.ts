@@ -463,6 +463,9 @@ export interface RowDisplayState {
   preference: GamePreferenceStatus | "neutral";
   totalWatchDrops: number;
   collectedWatchDrops: number;
+  unclaimedEarnedWatchDrops: number;
+  ignoredSubDropCount: number;
+  allCollected: boolean;
   shouldDim: boolean;
   isEndingSoon: boolean;
   isDropStatusUnknown: boolean;
@@ -493,6 +496,9 @@ export function evaluateRowDisplayState(
       preference: evaluated.preference,
       totalWatchDrops: evaluated.totalWatchDrops,
       collectedWatchDrops: evaluated.collectedWatchDrops,
+      unclaimedEarnedWatchDrops: evaluated.unclaimedEarnedWatchDrops,
+      ignoredSubDropCount: matched.ignoredSubDropCount,
+      allCollected: evaluated.allCollected,
       shouldDim: evaluated.shouldDim,
       isEndingSoon: evaluated.isEndingSoon,
       isDropStatusUnknown: false,
@@ -515,6 +521,9 @@ export function evaluateRowDisplayState(
     preference,
     totalWatchDrops: 0,
     collectedWatchDrops: 0,
+    unclaimedEarnedWatchDrops: 0,
+    ignoredSubDropCount: 0,
+    allCollected: false,
     shouldDim: false,
     isEndingSoon: false,
     isDropStatusUnknown: true,
@@ -604,6 +613,9 @@ async function runReconcileLoop(): Promise<DeepLinkTarget | null> {
           preference,
           totalWatchDrops,
           collectedWatchDrops,
+          unclaimedEarnedWatchDrops,
+          ignoredSubDropCount,
+          allCollected,
           shouldDim,
           isEndingSoon,
           isDropStatusUnknown,
@@ -673,6 +685,9 @@ async function runReconcileLoop(): Promise<DeepLinkTarget | null> {
             preference,
             isTempRevealed: visibility.isTempRevealed,
             shouldDim,
+            allCollected,
+            unclaimedEarnedWatchDrops,
+            ignoredSubDropCount,
             isEndingSoon,
             isDropStatusUnknown,
             msRemaining,

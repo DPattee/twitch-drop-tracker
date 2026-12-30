@@ -577,6 +577,59 @@ describe("popup UI & accessibility", () => {
     expect(byGame.get("VALORANT")).toContain("2/3 drops");
     expect(byGame.get("Rust")).toEqual(["Ready to claim"]);
     expect(byGame.get("Apex Legends")).toEqual(["Collected"]);
+
+    const cardByGame = new Map<string, HTMLElement>();
+    for (const card of cards) {
+      cardByGame.set(card.querySelector(".campaign-game")?.textContent ?? "", card);
+    }
+    expect(cardByGame.get("Rust")?.classList.contains("tdt-dimmed")).toBe(false);
+    expect(cardByGame.get("Apex Legends")?.classList.contains("tdt-dimmed")).toBe(true);
+  });
+
+  it("renders non-urgent degraded-mode fallback pills in popup when campaign detailsUnavailable is true", async () => {
+    const now = Date.now();
+    const { chromeMock } = createA11yChromeMock({
+      prefs: [
+        {
+          key: "valorant",
+          displayName: "VALORANT",
+          status: "followed",
+          twitchGameId: "g-1",
+          updatedAt: now
+        }
+      ],
+      cache: {
+        fetchedAt: now,
+        source: "gql",
+        authState: "authenticated",
+        partialFailure: true,
+        warningMessage: "Some campaign drop details could not be loaded.",
+        campaigns: [
+          {
+            ...makeCampaign({
+              id: "unknown-1",
+              endAt: new Date(now + 6 * 3600_000).toISOString(),
+              watchDrops: []
+            }),
+            detailsUnavailable: true
+          }
+        ]
+      }
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    await import("../src/popup/popup");
+    await vi.advanceTimersByTimeAsync(0);
+
+    const card = document.querySelector<HTMLElement>(".campaign-card")!;
+    expect(card.classList.contains("tdt-glow-expiring")).toBe(false);
+    expect(card.classList.contains("tdt-dimmed")).toBe(false);
+    expect(card.querySelector(".tdt-glow-followed")).toBeNull();
+    expect(card.querySelector(".tdt-pill-urgent")).toBeNull();
+    expect(card.querySelector(".campaign-end-date")?.classList.contains("is-urgent")).toBe(false);
+
+    const pills = Array.from(card.querySelectorAll(".tdt-pill")).map((p) => p.textContent);
+    expect(pills).toEqual(["Ends in 6h", "Drop status unknown"]);
   });
 
   it("refreshes #last-updated and card Ends in pill in place every 30s without destroying focused elements, and clears on pagehide", async () => {

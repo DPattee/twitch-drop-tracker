@@ -16,6 +16,9 @@ export interface RowControlState {
   preference: GamePreferenceStatus | "neutral";
   isTempRevealed: boolean;
   shouldDim: boolean;
+  allCollected?: boolean;
+  unclaimedEarnedWatchDrops?: number;
+  ignoredSubDropCount?: number;
   isEndingSoon: boolean;
   isDropStatusUnknown?: boolean;
   msRemaining: number;
@@ -1150,13 +1153,20 @@ export function mountRowControls(
 
   // Update pills in place without innerHTML.
   refs.pillsEl.replaceChildren();
+  const isComplete = Boolean(state.allCollected || state.shouldDim);
+  const unclaimedEarned = state.unclaimedEarnedWatchDrops ?? 0;
+  const subDropCount = state.ignoredSubDropCount ?? 0;
+
   if (state.isTempRevealed) {
     refs.pillsEl.appendChild(createPill("Hidden", "tdt-pill-hidden"));
   }
-  if (state.shouldDim) {
-    refs.pillsEl.appendChild(createPill("Collected", "tdt-pill-collected"));
-  }
-  if (!state.shouldDim) {
+  if (isComplete) {
+    if (unclaimedEarned > 0) {
+      refs.pillsEl.appendChild(createPill("Ready to claim", "tdt-pill-claim"));
+    } else {
+      refs.pillsEl.appendChild(createPill("Collected", "tdt-pill-collected"));
+    }
+  } else {
     if (state.isEndingSoon) {
       refs.pillsEl.appendChild(
         createPill(`Ends in ${formatTimeRemaining(state.msRemaining)}`, "tdt-pill-urgent")
@@ -1170,14 +1180,21 @@ export function mountRowControls(
         createPill(`Ends in ${formatTimeRemaining(state.msRemaining)}`)
       );
     }
-  }
-  if (state.isDropStatusUnknown && !state.shouldDim) {
-    refs.pillsEl.appendChild(createPill("Drop status unknown"));
-  }
-  if (state.totalWatchDrops > 0 && !state.shouldDim) {
-    refs.pillsEl.appendChild(
-      createPill(`${state.collectedWatchDrops}/${state.totalWatchDrops} drops`)
-    );
+    if (state.isDropStatusUnknown) {
+      refs.pillsEl.appendChild(createPill("Drop status unknown"));
+    }
+    if (unclaimedEarned > 0) {
+      refs.pillsEl.appendChild(
+        createPill(`${unclaimedEarned} ready to claim`, "tdt-pill-claim")
+      );
+    }
+    if (state.totalWatchDrops > 0) {
+      refs.pillsEl.appendChild(
+        createPill(`${state.collectedWatchDrops}/${state.totalWatchDrops} drops`)
+      );
+    } else if (!state.isDropStatusUnknown && subDropCount > 0) {
+      refs.pillsEl.appendChild(createPill("Sub-only drops"));
+    }
   }
 
   const isFollowed = state.preference === "followed";

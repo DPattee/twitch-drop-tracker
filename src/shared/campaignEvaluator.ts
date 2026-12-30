@@ -61,11 +61,17 @@ export function evaluateCampaign(
     }
   }
 
-  // Zero watch-time drops (e.g. sub-only campaign) stays strictly neutral.
+  const detailsUnavailable = Boolean(campaign.detailsUnavailable);
+
+  // Zero watch-time drops (e.g. sub-only campaign) or unavailable details stays strictly neutral.
   const hasUncollected =
-    totalWatchDrops > 0 && collectedWatchDrops < totalWatchDrops;
+    !detailsUnavailable &&
+    totalWatchDrops > 0 &&
+    collectedWatchDrops < totalWatchDrops;
   const allCollected =
-    totalWatchDrops > 0 && collectedWatchDrops >= totalWatchDrops;
+    !detailsUnavailable &&
+    totalWatchDrops > 0 &&
+    collectedWatchDrops >= totalWatchDrops;
 
   const parsedEnd = Date.parse(campaign.endAt);
   const hasValidEndAt = Number.isFinite(parsedEnd);
@@ -74,10 +80,15 @@ export function evaluateCampaign(
   const isEndingSoon =
     isActive && hasUncollected && msRemaining > 0 && msRemaining <= ENDING_SOON_MS;
 
-  const shouldDim = allCollected && totalWatchDrops > 0;
+  const shouldDim =
+    allCollected && totalWatchDrops > 0 && unclaimedEarnedWatchDrops === 0;
   const shouldGlowFollowed =
-    isActive && !shouldDim && preference === "followed" && hasUncollected;
-  const shouldGlowExpiring = !shouldDim && isEndingSoon;
+    !detailsUnavailable &&
+    isActive &&
+    !allCollected &&
+    preference === "followed" &&
+    hasUncollected;
+  const shouldGlowExpiring = !detailsUnavailable && !allCollected && isEndingSoon;
 
   return {
     campaign,

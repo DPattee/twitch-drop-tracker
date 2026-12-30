@@ -788,4 +788,83 @@ describe("chrome.storage wrapper", () => {
       "camp-b": now + 1
     });
   });
+
+  it("skips unchanged shards on write, omits empty tail writes, and coalesces concurrent preference mutations", async () => {
+    const games = makeSyntheticGames(60);
+    await replaceAllGamePreferences(games);
+    const meta = syncArea._raw.get(GAMES_META_KEY) as { shardCount: number };
+    expect(meta.shardCount).toBeGreaterThanOrEqual(2);
+
+    // Updating a game in the last shard only writes that changed shard + meta
+    syncArea.set.mockClear();
+    const lastGame = games[games.length - 1];
+    await setGamePreference({
+      ...lastGame,
+      status: lastGame.status === "followed" ? "ignored" : "followed",
+      updatedAt: 2_000_000_000_000
+    });
+    expect(syncArea.set).toHaveBeenCalledTimes(1);
+    const writtenPayload = syncArea.set.mock.calls[0][0] as Record<string, unknown>;
+    expect(Object.keys(writtenPayload)).toContain(GAMES_META_KEY);
+    expect(Object.keys(writtenPayload).length).toBeLessThan(meta.shardCount + 1);
+
+    // Shrinking clears tail shards in the atomic `set` (for cold-wake SW oldValue safety) and removes them
+    syncArea.set.mockClear();
+    syncArea.remove.mockClear();
+    await replaceAllGamePreferences([games[0]]);
+    const shrinkPayload = syncArea.set.mock.calls[0][0] as Record<string, unknown>;
+    for (let i = 1; i < meta.shardCount; i += 1) {
+      expect(shrinkPayload[`${GAMES_SHARD_PREFIX}${i}`]).toEqual([]);
+    }
+    expect(syncArea.remove).toHaveBeenCalledTimes(1);
+
+    // Coalescing concurrent set/remove mutations batches into a single sync.set
+    syncArea.set.mockClear();
+    await Promise.all([
+      setGamePreference({
+        key: "game a",
+        displayName: "Game A",
+        status: "followed",
+        updatedAt: 10
+      }),
+      setGamePreference({
+        key: "game b",
+        displayName: "Game B",
+        status: "ignored",
+        updatedAt: 11
+      }),
+      removeGamePreference(games[0].key)
+    ]);
+    expect(syncArea.set).toHaveBeenCalledTimes(1);
+    const coalesced = await getGamePreferences();
+    expect(Object.keys(coalesced).sort()).toEqual(["game a", "game b"]);
+  });
+
+  it("replaceAllGamePreferences deduplicates entries sharing the same twitchGameId", async () => {
+    await replaceAllGamePreferences([
+      {
+        key: "old title",
+        displayName: "Old Title",
+        status: "ignored",
+        twitchGameId: "999",
+        slug: "old-slug",
+        updatedAt: 100
+      },
+      {
+        key: "new title",
+        displayName: "New Title",
+        status: "followed",
+        twitchGameId: "999",
+        updatedAt: 200
+      }
+    ]);
+
+    const prefs = await getGamePreferences();
+    expect(Object.keys(prefs)).toEqual(["new title"]);
+    expect(prefs["new title"]).toMatchObject({
+      status: "followed",
+      twitchGameId: "999",
+      slug: "old-slug"
+    });
+  });
 });

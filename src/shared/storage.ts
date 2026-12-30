@@ -529,6 +529,15 @@ async function writeGamePreferencesUnlocked(
   ]);
   const prevShardCount = prevMeta?.shardCount ?? 0;
 
+  let existingShards: Record<string, unknown> = {};
+  if (prevShardCount > 0) {
+    const existingKeys: string[] = [];
+    for (let i = 0; i < prevShardCount; i += 1) {
+      existingKeys.push(shardKey(i));
+    }
+    existingShards = await chrome.storage.sync.get(existingKeys);
+  }
+
   const shards = packShards(entries, MAX_SHARD_BYTES);
   const nextMeta: GamesMeta = {
     version: 2,
@@ -540,9 +549,9 @@ async function writeGamePreferencesUnlocked(
     utf8ByteLength(SETTINGS_KEY + JSON.stringify(currentSettings)) +
     utf8ByteLength(GAMES_META_KEY + JSON.stringify(nextMeta));
 
-  const payload: Record<string, unknown> = {
-    [GAMES_META_KEY]: nextMeta
-  };
+  const payload: Record<string, unknown> = {};
+  let hasChangedShard = false;
+
   for (let i = 0; i < shards.length; i += 1) {
     const key = shardKey(i);
     const serialized = JSON.stringify(shards[i]);
@@ -553,7 +562,14 @@ async function writeGamePreferencesUnlocked(
       );
     }
     totalBytes += itemBytes;
-    payload[key] = shards[i];
+
+    const existingValue = existingShards[key];
+    const existingSerialized =
+      Array.isArray(existingValue) ? JSON.stringify(existingValue) : null;
+    if (existingSerialized !== serialized) {
+      payload[key] = shards[i];
+      hasChangedShard = true;
+    }
   }
 
   if (totalBytes > MAX_SYNC_TOTAL_BYTES) {
@@ -561,13 +577,25 @@ async function writeGamePreferencesUnlocked(
       `Synced storage quota exceeded (${totalBytes} / ${MAX_SYNC_TOTAL_BYTES} bytes). Remove unused games before saving.`
     );
   }
-  for (let i = shards.length; i < prevShardCount; i += 1) {
-    payload[shardKey(i)] = [];
+
+  const hasStaleShards = prevShardCount > shards.length;
+  if (hasStaleShards) {
+    // Clear tail shards in the same `set` batch as the updated metadata so a
+    // cold-wake service worker sees their `oldValue` in `onStorageChanged`
+    // before the follow-up `remove` deletes them (preventing false re-seeding).
+    for (let i = shards.length; i < prevShardCount; i += 1) {
+      payload[shardKey(i)] = [];
+    }
+  }
+  if (!prevMeta || hasChangedShard || hasStaleShards) {
+    payload[GAMES_META_KEY] = nextMeta;
   }
 
-  await chrome.storage.sync.set(payload);
+  if (Object.keys(payload).length > 0) {
+    await chrome.storage.sync.set(payload);
+  }
 
-  if (prevShardCount > shards.length) {
+  if (hasStaleShards) {
     const staleKeys: string[] = [];
     for (let i = shards.length; i < prevShardCount; i += 1) {
       staleKeys.push(shardKey(i));
@@ -578,56 +606,113 @@ async function writeGamePreferencesUnlocked(
   return unpackShards(shards);
 }
 
+type PendingPrefMutation =
+  | { kind: "set"; entry: GamePreference }
+  | { kind: "remove"; key: string };
+
+interface QueuedPrefMutation {
+  mutation: PendingPrefMutation;
+  resolve: (value: Record<string, GamePreference>) => void;
+  reject: (err: unknown) => void;
+}
+
+let pendingPrefMutations: QueuedPrefMutation[] = [];
+let prefFlushScheduled = false;
+
+function applyPrefMutation(
+  current: Record<string, GamePreference>,
+  mutation: PendingPrefMutation
+): boolean {
+  if (mutation.kind === "remove") {
+    if (!(mutation.key in current)) {
+      return false;
+    }
+    delete current[mutation.key];
+    return true;
+  }
+
+  const sanitized = sanitizeGamePreference(mutation.entry);
+  if (!sanitized.key) {
+    return false;
+  }
+
+  let inheritedSlug = current[sanitized.key]?.slug;
+  if (sanitized.twitchGameId) {
+    for (const [existingKey, existingEntry] of Object.entries(current)) {
+      if (
+        existingEntry.twitchGameId === sanitized.twitchGameId &&
+        existingKey !== sanitized.key
+      ) {
+        if (!inheritedSlug && existingEntry.slug) {
+          inheritedSlug = existingEntry.slug;
+        }
+        delete current[existingKey];
+      }
+    }
+  }
+
+  current[sanitized.key] = sanitizeGamePreference({
+    ...sanitized,
+    ...(!sanitized.slug && inheritedSlug ? { slug: inheritedSlug } : {})
+  });
+  return true;
+}
+
+function enqueuePrefMutation(
+  mutation: PendingPrefMutation
+): Promise<Record<string, GamePreference>> {
+  return new Promise<Record<string, GamePreference>>((resolve, reject) => {
+    pendingPrefMutations.push({ mutation, resolve, reject });
+    if (prefFlushScheduled) {
+      return;
+    }
+    prefFlushScheduled = true;
+
+    void withSyncLock(async () => {
+      const batch = pendingPrefMutations;
+      pendingPrefMutations = [];
+      prefFlushScheduled = false;
+
+      try {
+        const current = await readGamePreferencesUnlocked();
+        let changed = false;
+        for (const item of batch) {
+          if (applyPrefMutation(current, item.mutation)) {
+            changed = true;
+          }
+        }
+        const finalPrefs = changed
+          ? await writeGamePreferencesUnlocked(Object.values(current))
+          : current;
+        for (const item of batch) {
+          item.resolve(finalPrefs);
+        }
+      } catch (err) {
+        for (const item of batch) {
+          item.reject(err);
+        }
+      }
+    });
+  });
+}
+
 export async function setGamePreference(
   entry: GamePreference
 ): Promise<Record<string, GamePreference>> {
-  return withSyncLock(async () => {
-    const current = await readGamePreferencesUnlocked();
-    const sanitized = sanitizeGamePreference(entry);
-    if (!sanitized.key) {
-      return current;
-    }
-
-    let inheritedSlug = current[sanitized.key]?.slug;
-    if (sanitized.twitchGameId) {
-      for (const [existingKey, existingEntry] of Object.entries(current)) {
-        if (
-          existingEntry.twitchGameId === sanitized.twitchGameId &&
-          existingKey !== sanitized.key
-        ) {
-          if (!inheritedSlug && existingEntry.slug) {
-            inheritedSlug = existingEntry.slug;
-          }
-          delete current[existingKey];
-        }
-      }
-    }
-
-    current[sanitized.key] = sanitizeGamePreference({
-      ...sanitized,
-      ...(!sanitized.slug && inheritedSlug ? { slug: inheritedSlug } : {})
-    });
-    return writeGamePreferencesUnlocked(Object.values(current));
-  });
+  return enqueuePrefMutation({ kind: "set", entry });
 }
 
 export async function removeGamePreference(
   key: string
 ): Promise<Record<string, GamePreference>> {
-  return withSyncLock(async () => {
-    const current = await readGamePreferencesUnlocked();
-    if (!(key in current)) {
-      return current;
-    }
-    delete current[key];
-    return writeGamePreferencesUnlocked(Object.values(current));
-  });
+  return enqueuePrefMutation({ kind: "remove", key });
 }
 
 export async function replaceAllGamePreferences(
   entries: GamePreference[]
 ): Promise<Record<string, GamePreference>> {
-  return withSyncLock(() => writeGamePreferencesUnlocked(entries));
+  const deduped = dedupePreferencesByTwitchGameId(entries);
+  return withSyncLock(() => writeGamePreferencesUnlocked(deduped));
 }
 
 export async function mergeGamePreferences(

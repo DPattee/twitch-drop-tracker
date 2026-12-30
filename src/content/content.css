@@ -64,6 +64,12 @@
   border-color: rgba(46, 204, 113, 0.45);
 }
 
+.tdt-pill-claim {
+  color: #8be9fd;
+  background: rgba(0, 184, 217, 0.18);
+  border-color: rgba(0, 184, 217, 0.55);
+}
+
 .tdt-pill-hidden {
   color: #adadb8;
   background: rgba(173, 173, 184, 0.14);
