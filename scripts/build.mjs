@@ -72,13 +72,7 @@ function copyStaticAssets() {
     recursive: true
   });
 
-  const phase3ContentCss = path.join(rootDir, "src/content/content.css");
-  const legacyContentCss = path.join(rootDir, "src/content.css");
-  if (existsSync(phase3ContentCss)) {
-    copyFile("src/content/content.css", "content.css");
-  } else if (existsSync(legacyContentCss)) {
-    copyFile("src/content.css", "content.css");
-  }
+  copyFile("src/content/content.css", "content.css");
 
   copyFile("src/popup/popup.html", "popup/popup.html");
   copyFile("src/popup/popup.css", "popup/popup.css");
@@ -131,8 +125,7 @@ function watchStaticAssets() {
     "icons",
     "src/popup",
     "src/options",
-    "src/content",
-    "src/content.css"
+    "src/content"
   ];
 
   let timer = null;
