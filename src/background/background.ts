@@ -2,7 +2,8 @@ import {
   ENDING_SOON_MS,
   evaluateAllCampaigns,
   evaluateCampaign,
-  getBadgeSummary
+  getBadgeSummary,
+  isCampaignActive
 } from "../shared/campaignEvaluator";
 import type { RuntimeRequest } from "../shared/messages";
 import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
@@ -16,6 +17,7 @@ import {
   getNotifiedCampaignIds,
   getNotifiedCampaignsKey,
   getSettings,
+  isIncognitoContext,
   markCampaignsNotified,
   migrateLegacySettings,
   onStorageChanged,
@@ -244,14 +246,14 @@ async function notifyNewActiveCampaigns(
   const nowMs = Date.now();
   const campaignSource = allCampaigns ?? evaluated.map((item) => item.campaign);
   const activeIds = campaignSource
-    .filter((campaign) => campaign.status === "ACTIVE")
+    .filter((campaign) => isCampaignActive(campaign, nowMs))
     .map((campaign) => campaign.id);
 
   const notified = await getNotifiedCampaignIds(nowMs, activeIds);
   const newlyDiscovered = evaluated.filter(
     (item) =>
       item.preference === "followed" &&
-      item.campaign.status === "ACTIVE" &&
+      item.isActive &&
       item.hasUncollected &&
       !(item.campaign.id in notified)
   );
@@ -607,6 +609,27 @@ function isTwitchAuthTokenCookie(cookie: chrome.cookies.Cookie): boolean {
   return domain === "twitch.tv" || domain.endsWith(".twitch.tv");
 }
 
+async function isCookieInCurrentStore(
+  cookie: chrome.cookies.Cookie
+): Promise<boolean> {
+  if (!cookie.storeId) {
+    return true;
+  }
+
+  if (typeof chrome.cookies?.getAllCookieStores === "function") {
+    try {
+      const stores = await chrome.cookies.getAllCookieStores();
+      if (Array.isArray(stores) && stores.length > 0) {
+        return stores.some((store) => store.id === cookie.storeId);
+      }
+    } catch {
+      // Fall back to incognito/storeId heuristic below.
+    }
+  }
+
+  return isIncognitoContext() ? cookie.storeId !== "0" : cookie.storeId === "0";
+}
+
 export async function handleAuthCookieChanged(
   changeInfo: chrome.cookies.CookieChangeInfo
 ): Promise<void> {
@@ -615,6 +638,10 @@ export async function handleAuthCookieChanged(
   }
 
   if (changeInfo.removed && changeInfo.cause === "overwrite") {
+    return;
+  }
+
+  if (!(await isCookieInCurrentStore(changeInfo.cookie))) {
     return;
   }
 
@@ -748,15 +775,16 @@ async function seedActiveCachedCampaigns(): Promise<void> {
     return;
   }
 
+  const nowMs = Date.now();
   const activeIds = cache.campaigns
-    .filter((campaign) => campaign.status === "ACTIVE")
+    .filter((campaign) => isCampaignActive(campaign, nowMs))
     .map((campaign) => campaign.id);
 
   if (activeIds.length === 0) {
     return;
   }
 
-  await markCampaignsNotified(activeIds, Date.now(), activeIds);
+  await markCampaignsNotified(activeIds, nowMs, activeIds);
 }
 
 function addEntriesToUnion(
@@ -841,10 +869,11 @@ async function seedNewlyFollowedGames(
     return;
   }
 
+  const nowMs = Date.now();
   const activeIds: string[] = [];
   const matchingActiveIds: string[] = [];
   for (const campaign of cache.campaigns) {
-    if (campaign.status !== "ACTIVE") {
+    if (!isCampaignActive(campaign, nowMs)) {
       continue;
     }
     activeIds.push(campaign.id);
@@ -859,7 +888,7 @@ async function seedNewlyFollowedGames(
   }
 
   if (matchingActiveIds.length > 0) {
-    await markCampaignsNotified(matchingActiveIds, Date.now(), activeIds);
+    await markCampaignsNotified(matchingActiveIds, nowMs, activeIds);
   }
 }
 

@@ -19,6 +19,20 @@ function isWatchDropCollected(drop: WatchDropStatus): boolean {
   );
 }
 
+export function isCampaignActive(
+  campaign: Pick<CampaignSnapshot, "status" | "endAt">,
+  nowMs: number = Date.now()
+): boolean {
+  if (campaign.status !== "ACTIVE") {
+    return false;
+  }
+  const parsedEnd = Date.parse(campaign.endAt);
+  if (!Number.isFinite(parsedEnd)) {
+    return true;
+  }
+  return parsedEnd > nowMs;
+}
+
 export function evaluateCampaign(
   campaign: CampaignSnapshot,
   prefs: Record<string, GamePreference>,
@@ -56,8 +70,7 @@ export function evaluateCampaign(
   const parsedEnd = Date.parse(campaign.endAt);
   const hasValidEndAt = Number.isFinite(parsedEnd);
   const msRemaining = hasValidEndAt ? parsedEnd - nowMs : 0;
-  const isActive =
-    campaign.status === "ACTIVE" && (!hasValidEndAt || msRemaining > 0);
+  const isActive = isCampaignActive(campaign, nowMs);
   const isEndingSoon =
     isActive && hasUncollected && msRemaining > 0 && msRemaining <= ENDING_SOON_MS;
 

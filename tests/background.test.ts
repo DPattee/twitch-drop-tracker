@@ -1878,4 +1878,93 @@ describe("background service worker notifications", () => {
     const notified = await storage.getNotifiedCampaignIds();
     expect(notified["camp-zeta"]).toBeUndefined();
   });
+
+  it("ignores expired campaigns with stale status ACTIVE when notifying and seeding", async () => {
+    const expiredEndAt = new Date(Date.now() - 60_000).toISOString();
+    const games: GamePreference[] = [
+      {
+        key: "valorant",
+        displayName: "VALORANT",
+        status: "followed",
+        twitchGameId: "g-exp",
+        updatedAt: 100
+      }
+    ];
+    await storage.replaceAllGamePreferences(games);
+
+    const expiredCampaign: CampaignSnapshot = {
+      ...makeCampaignSnapshot("camp-expired-active", "g-exp", "VALORANT"),
+      status: "ACTIVE",
+      endAt: expiredEndAt
+    };
+
+    // 1. Toggling notifications on does NOT seed expired stale-ACTIVE campaign
+    await storage.saveCampaignCache({
+      fetchedAt: Date.now(),
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [expiredCampaign]
+    });
+    await storage.saveSettings({ enableNotifications: false });
+    await storage.saveSettings({ enableNotifications: true });
+    await flushMicrotasks();
+
+    expect(await storage.getNotifiedCampaignIds()).toEqual({});
+
+    // 2. Scan does NOT fire a notification for expired stale-ACTIVE campaign
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => mockGqlStage1Response([expiredCampaign]))
+    );
+    await background.runCampaignScan("manual");
+
+    expect(chromeMock.notifications.create).not.toHaveBeenCalled();
+    expect(await storage.getNotifiedCampaignIds()).toEqual({});
+  });
+
+  it("ignores chrome.cookies.onChanged events from a different cookie storeId under split incognito", async () => {
+    const existingCache: CampaignCache = {
+      fetchedAt: 1_700_000_000_000,
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [makeCampaignSnapshot("camp-reg", "g-1", "VALORANT")]
+    };
+    localArea._raw.set(storage.CAMPAIGN_CACHE_KEY, existingCache);
+
+    await background.handleAuthCookieChanged({
+      removed: true,
+      cause: "explicit",
+      cookie: makeAuthCookie({ storeId: "1" })
+    });
+
+    expect(localArea._raw.get(storage.CAMPAIGN_CACHE_KEY)).toEqual(existingCache);
+
+    // Incognito context with getAllCookieStores returning ["1"] ignores regular store "0"
+    vi.stubGlobal("chrome", {
+      ...chromeMock,
+      extension: { inIncognitoContext: true },
+      cookies: {
+        ...chromeMock.cookies,
+        getAllCookieStores: vi.fn(async () => [{ id: "1", tabIds: [] }])
+      }
+    });
+    const incogCache: CampaignCache = {
+      fetchedAt: 1_700_000_100_000,
+      source: "gql",
+      authState: "authenticated",
+      campaigns: [makeCampaignSnapshot("camp-incog", "g-2", "Rust")]
+    };
+    localArea._raw.set(storage.CAMPAIGN_CACHE_INCOGNITO_KEY, incogCache);
+
+    await background.handleAuthCookieChanged({
+      removed: true,
+      cause: "explicit",
+      cookie: makeAuthCookie({ storeId: "0" })
+    });
+
+    expect(localArea._raw.get(storage.CAMPAIGN_CACHE_INCOGNITO_KEY)).toEqual(
+      incogCache
+    );
+    expect(localArea._raw.get(storage.CAMPAIGN_CACHE_KEY)).toEqual(existingCache);
+  });
 });

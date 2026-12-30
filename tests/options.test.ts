@@ -1030,4 +1030,60 @@ describe("options UI polish", () => {
     ).not.toBeNull();
     expect(undoBanner.hidden).toBe(true);
   });
+
+  it("does not show Active drop badge for expired cached campaigns with stale status ACTIVE", async () => {
+    const now = Date.now();
+    const { chromeMock } = createPolishChromeMock({
+      prefs: [
+        {
+          key: "valorant",
+          displayName: "VALORANT",
+          status: "followed",
+          twitchGameId: "g-val",
+          updatedAt: now
+        },
+        {
+          key: "rust",
+          displayName: "Rust",
+          status: "followed",
+          twitchGameId: "g-rust",
+          updatedAt: now
+        }
+      ],
+      cache: {
+        fetchedAt: now,
+        source: "gql",
+        authState: "authenticated",
+        campaigns: [
+          makePolishCampaign({
+            id: "camp-expired",
+            gameId: "g-val",
+            gameKey: "valorant",
+            gameName: "VALORANT",
+            status: "ACTIVE",
+            endAt: new Date(now - 60_000).toISOString()
+          }),
+          makePolishCampaign({
+            id: "camp-live",
+            gameId: "g-rust",
+            gameKey: "rust",
+            gameName: "Rust",
+            status: "ACTIVE",
+            endAt: new Date(now + 60_000).toISOString()
+          })
+        ]
+      }
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    await import("../src/options/options");
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(
+      document.querySelector('.game-row[data-game-key="valorant"] .badge-active')
+    ).toBeNull();
+    expect(
+      document.querySelector('.game-row[data-game-key="rust"] .badge-active')
+    ).not.toBeNull();
+  });
 });

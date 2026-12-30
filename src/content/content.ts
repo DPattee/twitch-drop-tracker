@@ -1,4 +1,4 @@
-import { evaluateCampaign } from "../shared/campaignEvaluator";
+import { evaluateCampaign, isCampaignActive } from "../shared/campaignEvaluator";
 import type { PageStatusResponse, RuntimeRequest } from "../shared/messages";
 import { matchGamePreference, normalizeGameKey } from "../shared/normalize";
 import {
@@ -225,7 +225,8 @@ export function matchSnapshotForRow(
   row: ParsedCampaignRow,
   pref: GamePreference | undefined,
   campaigns: CampaignSnapshot[],
-  usedIds: Set<string>
+  usedIds: Set<string>,
+  nowMs: number = Date.now()
 ): CampaignSnapshot | undefined {
   const candidates = campaigns.filter((campaign) => {
     if (usedIds.has(campaign.id)) {
@@ -276,8 +277,8 @@ export function matchSnapshotForRow(
         if (
           delta < bestDelta ||
           (delta === bestDelta &&
-            candidate.status === "ACTIVE" &&
-            bestCandidate?.status !== "ACTIVE")
+            isCampaignActive(candidate, nowMs) &&
+            (!bestCandidate || !isCampaignActive(bestCandidate, nowMs)))
         ) {
           bestDelta = delta;
           bestCandidate = candidate;
@@ -290,7 +291,7 @@ export function matchSnapshotForRow(
 
   if (!selected) {
     selected =
-      candidates.find((c) => c.status === "ACTIVE") ?? candidates[0];
+      candidates.find((c) => isCampaignActive(c, nowMs)) ?? candidates[0];
   }
 
   if (selected) {
@@ -584,7 +585,13 @@ async function runReconcileLoop(): Promise<DeepLinkTarget | null> {
 
       for (const row of rows) {
         const pref = matchGamePreference({ name: row.gameName }, prefs);
-        const matched = matchSnapshotForRow(row, pref, campaigns, usedSnapshotIds);
+        const matched = matchSnapshotForRow(
+          row,
+          pref,
+          campaigns,
+          usedSnapshotIds,
+          nowMs
+        );
 
         row.rowEl.setAttribute("data-tdt-game-key", row.gameKey);
         if (matched) {

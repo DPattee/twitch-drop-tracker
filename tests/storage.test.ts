@@ -763,4 +763,29 @@ describe("chrome.storage wrapper", () => {
 
     expect(received).toEqual([{ area: "sync", keys: [SETTINGS_KEY] }]);
   });
+
+  it("serializes concurrent markCampaignsNotified calls so both IDs are preserved", async () => {
+    const originalGet = localArea.get;
+    const originalSet = localArea.set;
+    localArea.get = vi.fn(async (keys) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return originalGet(keys);
+    });
+    localArea.set = vi.fn(async (items) => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return originalSet(items);
+    });
+
+    const now = 1_700_000_000_000;
+    await Promise.all([
+      markCampaignsNotified(["camp-a"], now),
+      markCampaignsNotified(["camp-b"], now + 1)
+    ]);
+
+    const notified = await getNotifiedCampaignIds(now + 2);
+    expect(notified).toEqual({
+      "camp-a": now,
+      "camp-b": now + 1
+    });
+  });
 });

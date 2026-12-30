@@ -901,20 +901,38 @@ export async function getNotifiedCampaignIds(
   return pruneNotifiedMap(stored[key], nowMs, activeCampaignIds);
 }
 
+let notifiedLockChain: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes read-modify-write operations on `tdt_notified_campaigns` in
+ * `chrome.storage.local` so concurrent scans and preference listeners do not
+ * clobber each other's updates.
+ */
+export function withNotifiedLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = notifiedLockChain.then(fn, fn);
+  notifiedLockChain = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
 export async function markCampaignsNotified(
   ids: string[],
   nowMs: number = Date.now(),
   activeCampaignIds?: Iterable<string>
 ): Promise<Record<string, number>> {
-  const key = getNotifiedCampaignsKey();
-  const current = await getNotifiedCampaignIds(nowMs, activeCampaignIds);
-  for (const id of ids) {
-    if (id) {
-      current[id] = nowMs;
+  return withNotifiedLock(async () => {
+    const key = getNotifiedCampaignsKey();
+    const current = await getNotifiedCampaignIds(nowMs, activeCampaignIds);
+    for (const id of ids) {
+      if (id) {
+        current[id] = nowMs;
+      }
     }
-  }
-  await chrome.storage.local.set({ [key]: current });
-  return current;
+    await chrome.storage.local.set({ [key]: current });
+    return current;
+  });
 }
 
 export function onStorageChanged(

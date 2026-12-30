@@ -1,3 +1,4 @@
+import { isCampaignActive } from "../shared/campaignEvaluator";
 import type { RefreshCampaignsResponse } from "../shared/messages";
 import {
   formatRelativeTime,
@@ -195,7 +196,8 @@ function applySettingsToForm(settings: ExtensionSettings): void {
 
 function computeActiveFollowedKeys(
   prefs: Record<string, GamePreference>,
-  cache: CampaignCache | null
+  cache: CampaignCache | null,
+  nowMs: number = Date.now()
 ): Set<string> {
   const activeKeys = new Set<string>();
   if (!cache || !Array.isArray(cache.campaigns)) {
@@ -206,7 +208,7 @@ function computeActiveFollowedKeys(
   const activeNormalizedNames = new Set<string>();
 
   for (const camp of cache.campaigns) {
-    if (camp.status !== "ACTIVE") {
+    if (!isCampaignActive(camp, nowMs)) {
       continue;
     }
     if (camp.gameId) {

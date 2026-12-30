@@ -2149,4 +2149,68 @@ describe("content script sibling controls & orphan pruning", () => {
       )
     ).not.toBeNull();
   });
+
+  it("prefers genuinely active campaign over expired stale-ACTIVE campaign in matchSnapshotForRow", async () => {
+    const now = Date.now();
+    const { chromeMock } = createSiblingChromeMock({
+      settings: {
+        enableFiltering: false,
+        enableNotifications: false,
+        scanIntervalMinutes: 30
+      },
+      prefs: [],
+      cache: {
+        fetchedAt: now,
+        source: "gql",
+        authState: "authenticated",
+        campaigns: []
+      }
+    });
+    vi.stubGlobal("chrome", chromeMock);
+
+    loadedSiblingContent = await import("../src/content/content");
+    const { matchSnapshotForRow } = loadedSiblingContent;
+
+    const fakeRow = {
+      rowEl: document.createElement("div"),
+      titleEl: document.createElement("h3"),
+      mountEl: document.createElement("div"),
+      gameName: "VALORANT",
+      gameKey: "valorant"
+    };
+
+    const expiredStaleActive: CampaignSnapshot = {
+      id: "stale-expired",
+      name: "Old Drops",
+      status: "ACTIVE",
+      gameId: "g-1",
+      gameKey: "valorant",
+      gameName: "VALORANT",
+      startAt: new Date(now - 10 * 3600_000).toISOString(),
+      endAt: new Date(now - 1000).toISOString(),
+      watchDrops: [],
+      ignoredSubDropCount: 0
+    };
+    const genuinelyActive: CampaignSnapshot = {
+      id: "live-active",
+      name: "Current Drops",
+      status: "ACTIVE",
+      gameId: "g-1",
+      gameKey: "valorant",
+      gameName: "VALORANT",
+      startAt: new Date(now - 3600_000).toISOString(),
+      endAt: new Date(now + 24 * 3600_000).toISOString(),
+      watchDrops: [],
+      ignoredSubDropCount: 0
+    };
+
+    const matched = matchSnapshotForRow(
+      fakeRow,
+      undefined,
+      [expiredStaleActive, genuinelyActive],
+      new Set(),
+      now
+    );
+    expect(matched?.id).toBe("live-active");
+  });
 });
